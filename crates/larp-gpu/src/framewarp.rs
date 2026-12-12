@@ -69,6 +69,13 @@ static INPUT_DELAY_MS_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
 /// nothing is uncovered inside the picture, and the character leans with the turn by at most
 /// the warp's angle until the next frame of the title's.
 static ORBIT_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+/// How much of the up and down turn foretold from the stick the warp makes
+/// (`LARP_FRAME_WARP_PITCH`, 0 to 1; 1 unless set; the mouse's is made whole). A stick pushed sideways is rarely level, and a
+/// third-person camera that levels itself does not follow what is left of it: the warp then
+/// pushes the picture up or down by a turn the title never makes, and a band at the top or the
+/// bottom of the screen has no picture. The up and down turn of a newer view of the title's own
+/// is not what this scales.
+static PITCH_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 
 /// Lock states:
 /// - `BLOCK_LOCKED`: set by `mouselook` when `LookInputBlock` locks camera look (cutscenes/minigames).
@@ -126,6 +133,14 @@ pub fn init_from_env() {
             let part = part.clamp(0.0, 1.0);
             ORBIT_BITS.store(part.to_bits(), Ordering::Relaxed);
             tracing::info!(part, "frame warp: the part of the orbit the warp follows (LARP_FRAME_WARP_ORBIT)");
+        }
+        if let Ok(v) = std::env::var("LARP_FRAME_WARP_PITCH")
+            && let Ok(part) = v.trim().parse::<f32>()
+            && part.is_finite()
+        {
+            let part = part.clamp(0.0, 1.0);
+            PITCH_BITS.store(part.to_bits(), Ordering::Relaxed);
+            tracing::info!(part, "frame warp: the part of the stick's foretold up and down turn the warp makes (LARP_FRAME_WARP_PITCH)");
         }
     });
 }
@@ -640,8 +655,10 @@ impl PoseTracker {
         };
         let mut raw = [lx, ly];
         if ts > 0 && now.saturating_sub(ts) < 100_000_000 {
+            let pitch = if use_mouse { 1.0 } else { f32::from_bits(PITCH_BITS.load(Ordering::Relaxed)) as f64 };
+            let part = [1.0, pitch];
             for i in 0..2 {
-                raw[i] += axes[i].weighted_scale() * units[i];
+                raw[i] += axes[i].weighted_scale() * units[i] * part[i];
             }
         }
         // Reduce the spatial budget at longer native frame intervals. Smooth
