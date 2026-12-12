@@ -1514,8 +1514,23 @@ pub(crate) fn record_warp(
         }
     }
 
-    let ok = eng.ngx.as_mut().is_some_and(|ngx| {
-        ngx.evaluate(
+    // With a mirrored margin around the picture and the depth (see section 5), the
+    // warp has something other than the repeated edge line to bring in at the edges.
+    let padded =
+        record_padded_inputs(host, list, hudless_tex, &inputs.depth, out_size, inputs.depth_size, color_fmt);
+    let ok = eng.ngx.as_mut().is_some_and(|ngx| match &padded {
+        Some(p) => ngx.evaluate(
+            list,
+            &p.color,
+            &p.depth,
+            &p.out,
+            p.size,
+            p.depth_size,
+            inputs.depth_inverted,
+            &padded_view(&target_view, p.scale),
+            &padded_view(&inputs.view, p.scale),
+        ),
+        None => ngx.evaluate(
             list,
             hudless_tex,
             &inputs.depth,
@@ -1525,8 +1540,11 @@ pub(crate) fn record_warp(
             inputs.depth_inverted,
             &target_view,
             &inputs.view,
-        )
+        ),
     });
+    if ok && let Some(p) = &padded {
+        record_padded_output(list, p, &output, out_size);
+    }
 
     // SAFETY: restore states so caller finds `hudless_tex` in `hudless_state` and `output` in `COPY_SOURCE`.
     unsafe {
@@ -1701,7 +1719,7 @@ struct FieldPass {
 unsafe impl Send for FieldPass {}
 
 impl FieldPass {
-    fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
+    fn new(device: &ID3D12Device, hlsl: &str) -> windows::core::Result<Self> {
         use windows::Win32::Graphics::Direct3D::ID3DBlob;
         let ranges = [
             D3D12_DESCRIPTOR_RANGE {
@@ -1758,7 +1776,7 @@ impl FieldPass {
             let bytes = std::slice::from_raw_parts(rs_blob.GetBufferPointer().cast::<u8>(), rs_blob.GetBufferSize());
             device.CreateRootSignature(0, bytes)?
         };
-        let code = crate::host::compile(FIELD_HLSL, windows::core::s!("main"), windows::core::s!("cs_5_1"))?;
+        let code = crate::host::compile(hlsl, windows::core::s!("main"), windows::core::s!("cs_5_1"))?;
         let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
             CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
@@ -1864,7 +1882,7 @@ pub(crate) fn record_distortion_field(
         return None;
     }
     if state.pass.is_none() {
-        match FieldPass::new(&host.device) {
+        match FieldPass::new(&host.device, FIELD_HLSL) {
             Ok(pass) => state.pass = Some(pass),
             Err(e) => {
                 tracing::warn!(error = %e, "frame warp: the distortion field pass was not made; no field this run");
@@ -1945,6 +1963,311 @@ pub(crate) fn record_distortion_field(
         );
     }
     Some(field)
+}
+
+// ============================================================================
+// 5. A mirrored margin around the warp's inputs
+// ============================================================================
+//
+// A warp moves the picture, and along the edges it moves away from there is no
+// picture to take: `nvngx_latewarp.dll` repeats the edge line there, a strip of
+// streaks a few pixels wide, mostly along the top and the bottom. Under frame
+// generation each real frame has a different strip and DLSS-G smears between them.
+//
+// So the warp is given a picture and a depth with a mirrored margin around them,
+// and cameras whose projections cover that wider picture; its output's middle is
+// the frame. What the margin brings in is a reflection of the picture's own edge,
+// not what is really there, and it has the edge's texture in place of streaks.
+
+/// The margin on each side, in the output's pixels (`LARP_FRAME_WARP_EDGE_PAD`,
+/// 0 for none; 96 by default).
+fn edge_pad() -> u32 {
+    static PAD: OnceLock<u32> = OnceLock::new();
+    *PAD.get_or_init(|| {
+        let pad = std::env::var("LARP_FRAME_WARP_EDGE_PAD")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map_or(96, |v| v.min(256));
+        // Whole 8x8 groups on each side.
+        let pad = pad / 8 * 8;
+        tracing::info!(pixels = pad, "frame warp: mirrored margin around the warp's inputs (LARP_FRAME_WARP_EDGE_PAD)");
+        pad
+    })
+}
+
+const PAD_HLSL: &str = r#"
+cbuffer Cb : register(b0) {
+    int2 g_src_size;
+    int2 g_pad;
+};
+Texture2D<float4> g_src : register(t0);
+RWTexture2D<float4> g_dst : register(u0);
+
+int mirrored(int v, int n) {
+    v = v < 0 ? -v - 1 : v;
+    v = v >= n ? 2 * n - 1 - v : v;
+    return clamp(v, 0, n - 1);
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    int2 p = int2(id.xy) - g_pad;
+    int2 s = int2(mirrored(p.x, g_src_size.x), mirrored(p.y, g_src_size.y));
+    g_dst[id.xy] = g_src.Load(int3(s, 0));
+}
+"#;
+
+const PAD_DEPTH_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R32_FLOAT;
+const PAD_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+
+/// What the warp reads and writes in place of the frame's own textures.
+struct Padded {
+    color: ID3D12Resource,
+    depth: ID3D12Resource,
+    /// The warp's output, in `UNORDERED_ACCESS` at rest.
+    out: ID3D12Resource,
+    size: [u32; 2],
+    depth_size: [u32; 2],
+    pad: u32,
+    /// The projections' scale on x and y: the frame's part of the wider picture.
+    scale: [f64; 2],
+}
+
+struct PadState {
+    pass: Option<FieldPass>,
+    failed: bool,
+    made: Option<Padded>,
+    key: ([u32; 2], [u32; 2], DXGI_FORMAT, u32),
+    /// Earlier sizes' textures: lists still in flight may read them.
+    kept: Vec<ID3D12Resource>,
+    said: bool,
+}
+
+// SAFETY: accessed strictly under the `pad_state` mutex.
+unsafe impl Send for PadState {}
+
+fn pad_state() -> &'static Mutex<PadState> {
+    static STATE: OnceLock<Mutex<PadState>> = OnceLock::new();
+    STATE.get_or_init(|| {
+        Mutex::new(PadState {
+            pass: None,
+            failed: false,
+            made: None,
+            key: ([0; 2], [0; 2], DXGI_FORMAT_UNKNOWN, 0),
+            kept: Vec::new(),
+            said: false,
+        })
+    })
+}
+
+fn pad_texture(
+    device: &ID3D12Device,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    state: D3D12_RESOURCE_STATES,
+) -> Option<ID3D12Resource> {
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: u64::from(size[0]),
+        Height: size[1],
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let mut made: Option<ID3D12Resource> = None;
+    // SAFETY: plain UAV-capable default-heap texture creation.
+    if let Err(e) = unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made) } {
+        tracing::warn!(error = %e, width = size[0], height = size[1], format = format.0, "frame warp: a margin texture was not made");
+        return None;
+    }
+    made
+}
+
+/// The camera `view` with its projection over a picture `scale` times wider: what
+/// was at the edge of the frame is at `scale` of the way to the wider picture's.
+fn padded_view(view: &View, scale: [f64; 2]) -> View {
+    let mut wide = *view;
+    for r in 0..4 {
+        wide.to_clip[r][0] *= scale[0];
+        wide.to_clip[r][1] *= scale[1];
+    }
+    for c in 0..4 {
+        wide.from_clip[0][c] /= scale[0];
+        wide.from_clip[1][c] /= scale[1];
+    }
+    wide
+}
+
+/// Records on `list` the copies of the frame's picture and depth with a mirrored
+/// margin, and gives what the warp is to read and write in their place. Both
+/// sources are in `NON_PIXEL_SHADER_RESOURCE`, and so are the copies after.
+/// `None` when there is no margin (the setting, or something of it was not made):
+/// the warp then reads the frame's own textures, as it did.
+fn record_padded_inputs(
+    host: &Host,
+    list: &ID3D12GraphicsCommandList,
+    color: &ID3D12Resource,
+    depth: &ID3D12Resource,
+    out_size: [u32; 2],
+    depth_size: [u32; 2],
+    color_fmt: DXGI_FORMAT,
+) -> Option<Padded> {
+    let pad = edge_pad();
+    if pad == 0 || out_size[0] == 0 || out_size[1] == 0 || depth_size[0] == 0 || depth_size[1] == 0 {
+        return None;
+    }
+    let mut state = pad_state().lock().unwrap_or_else(|e| e.into_inner());
+    if state.failed {
+        return None;
+    }
+    if state.pass.is_none() {
+        match FieldPass::new(&host.device, PAD_HLSL) {
+            Ok(pass) => state.pass = Some(pass),
+            Err(e) => {
+                tracing::warn!(error = %e, "frame warp: the margin pass was not made; the warp reads the frame as it is");
+                state.failed = true;
+                return None;
+            }
+        }
+    }
+    let format = uav_compatible_format(color_fmt);
+    let key = (out_size, depth_size, format, pad);
+    if state.made.is_none() || state.key != key {
+        if let Some(old) = state.made.take() {
+            state.kept.extend([old.color, old.depth, old.out]);
+        }
+        // The depth's margin, the same part of its picture as the colour's of its own.
+        let depth_pad = [
+            (f64::from(pad) * f64::from(depth_size[0]) / f64::from(out_size[0])).round() as u32,
+            (f64::from(pad) * f64::from(depth_size[1]) / f64::from(out_size[1])).round() as u32,
+        ];
+        let size = [out_size[0] + 2 * pad, out_size[1] + 2 * pad];
+        let wide_depth = [depth_size[0] + 2 * depth_pad[0], depth_size[1] + 2 * depth_pad[1]];
+        let made = (|| {
+            Some(Padded {
+                color: pad_texture(&host.device, size, format, PAD_REST)?,
+                depth: pad_texture(&host.device, wide_depth, PAD_DEPTH_FORMAT, PAD_REST)?,
+                out: pad_texture(&host.device, size, format, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?,
+                size,
+                depth_size: wide_depth,
+                pad,
+                scale: [
+                    f64::from(out_size[0]) / f64::from(size[0]),
+                    f64::from(out_size[1]) / f64::from(size[1]),
+                ],
+            })
+        })();
+        let Some(made) = made else {
+            state.failed = true;
+            return None;
+        };
+        state.made = Some(made);
+        state.key = key;
+        if !state.said {
+            state.said = true;
+            tracing::info!(
+                pixels = pad,
+                width = size[0],
+                height = size[1],
+                depth_width = wide_depth[0],
+                depth_height = wide_depth[1],
+                format = format.0,
+                "frame warp: the warp reads a picture with a mirrored margin"
+            );
+        }
+    }
+    let state = &mut *state;
+    let made = state.made.as_ref()?;
+    let pass = state.pass.as_mut()?;
+    let depth_pad = [(made.depth_size[0] - depth_size[0]) / 2, (made.depth_size[1] - depth_size[1]) / 2];
+    // SAFETY: live textures.
+    let depth_fmt = unsafe { depth.GetDesc() }.Format;
+    let jobs: [(&ID3D12Resource, Option<DXGI_FORMAT>, &ID3D12Resource, DXGI_FORMAT, [u32; 2], [u32; 2], [u32; 2]); 2] = [
+        (color, None, &made.color, format, out_size, [pad, pad], made.size),
+        (depth, Some(field_depth_srv(depth_fmt)), &made.depth, PAD_DEPTH_FORMAT, depth_size, depth_pad, made.depth_size),
+    ];
+    // SAFETY: an open list of ours; live resources; descriptors of ring slots of our
+    // own heap; each copy is left in its state of rest.
+    unsafe {
+        list.SetDescriptorHeaps(&[Some(pass.heap.clone())]);
+        list.SetComputeRootSignature(&pass.root);
+        list.SetPipelineState(&pass.pso);
+        for (src, src_fmt, dst, dst_fmt, src_size, margin, dst_size) in jobs {
+            let slot = pass.next_slot % FIELD_SLOTS;
+            pass.next_slot = pass.next_slot.wrapping_add(1);
+            let cpu = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu_base + ((slot * 2 + i) as usize) * (pass.step as usize) };
+            let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu_base + u64::from(slot * 2) * u64::from(pass.step) };
+            let srv = src_fmt.map(|f| D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: f,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+            });
+            let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: dst_fmt,
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
+            };
+            host.device.CreateShaderResourceView(src, srv.as_ref().map(std::ptr::from_ref), cpu(0));
+            host.device.CreateUnorderedAccessView(dst, None, Some(&uav), cpu(1));
+            let cb: [i32; 4] = [src_size[0] as i32, src_size[1] as i32, margin[0] as i32, margin[1] as i32];
+            list.ResourceBarrier(&[transition(dst, PAD_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            list.SetComputeRoot32BitConstants(0, 4, cb.as_ptr().cast(), 0);
+            list.SetComputeRootDescriptorTable(1, gpu);
+            list.Dispatch(dst_size[0].div_ceil(8), dst_size[1].div_ceil(8), 1);
+            list.ResourceBarrier(&[transition(dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PAD_REST)]);
+        }
+    }
+    Some(Padded {
+        color: made.color.clone(),
+        depth: made.depth.clone(),
+        out: made.out.clone(),
+        size: made.size,
+        depth_size: made.depth_size,
+        pad: made.pad,
+        scale: made.scale,
+    })
+}
+
+/// Records on `list` the copy of the padded warp's middle into `output`, which is
+/// in `UNORDERED_ACCESS` before and after, as the padded output is.
+fn record_padded_output(list: &ID3D12GraphicsCommandList, padded: &Padded, output: &ID3D12Resource, out_size: [u32; 2]) {
+    let src_box = D3D12_BOX {
+        left: padded.pad,
+        top: padded.pad,
+        front: 0,
+        right: padded.pad + out_size[0],
+        bottom: padded.pad + out_size[1],
+        back: 1,
+    };
+    // SAFETY: an open list of ours; live textures in the states named; the copy
+    // locations borrow them for the call alone.
+    unsafe {
+        list.ResourceBarrier(&[
+            transition(&padded.out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            transition(output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST),
+        ]);
+        let dst = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(output),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        let src = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&padded.out),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        list.CopyTextureRegion(&dst, 0, 0, 0, &src, Some(&src_box));
+        list.ResourceBarrier(&[
+            transition(&padded.out, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            transition(output, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+        ]);
+    }
 }
 
 #[cfg(test)]
