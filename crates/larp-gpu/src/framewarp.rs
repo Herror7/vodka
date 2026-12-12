@@ -1427,6 +1427,8 @@ pub(crate) fn record_warp(
     inputs: &WarpFrameInputs,
     fg_active: bool,
 ) -> Option<ID3D12Resource> {
+    // No target camera stands for this frame until it is warped below.
+    *LAST_TARGET.lock().unwrap_or_else(|e| e.into_inner()) = None;
     if mode() == Mode::Off {
         return None;
     }
@@ -1569,7 +1571,380 @@ pub(crate) fn record_warp(
         );
     }
 
+    *LAST_TARGET.lock().unwrap_or_else(|e| e.into_inner()) = Some(target_view);
     Some(output)
+}
+
+// ---------------------------------------------------------------------------
+// DLSS-G bidirectional distortion field (Frame Warp together with frame generation)
+// ---------------------------------------------------------------------------
+//
+// With `LARP_FRAME_WARP_WITH_FG=1` the HUD-less picture and the back buffer DLSS-G
+// gets are warped, while the depth, the motion vectors and the camera constants it
+// gets are those of the rendered view. Streamline has an input for that case,
+// `kBufferTypeBidirectionalDistortionField`: RG is the displacement from a
+// distorted (warped) pixel to its undistorted one, BA the displacement from an
+// undistorted pixel to its distorted one, in UV. This pass writes it at half the
+// window's size from the frame's depth and the rendered and target cameras.
+//
+// `LARP_FRAME_WARP_FG_FIELD=0` turns it off (the build then behaves as upstream).
+// `LARP_FRAME_WARP_FG_FIELD_UNITS=mvec` writes the displacements in the motion
+// vector buffer's own units (UV over `mvecScale`) instead of UV.
+
+/// The warp's target camera of the frame `record_warp` last warped on this thread's
+/// list; taken by `record_distortion_field`.
+static LAST_TARGET: Mutex<Option<View>> = Mutex::new(None);
+static FIELD_REFUSED: AtomicBool = AtomicBool::new(false);
+static FIELD_TAGGED: AtomicU64 = AtomicU64::new(0);
+static FIELD_WARPED: AtomicU64 = AtomicU64::new(0);
+
+/// (on, in motion vector units).
+fn fg_field_settings() -> (bool, bool) {
+    static SET: OnceLock<(bool, bool)> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let on = std::env::var("LARP_FRAME_WARP_FG_FIELD")
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+            .unwrap_or(true);
+        let mvec = std::env::var("LARP_FRAME_WARP_FG_FIELD_UNITS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("mvec"));
+        tracing::info!(
+            on,
+            units = if mvec { "mvec" } else { "uv" },
+            "frame warp: DLSS-G distortion field (LARP_FRAME_WARP_FG_FIELD, LARP_FRAME_WARP_FG_FIELD_UNITS)"
+        );
+        (on, mvec)
+    })
+}
+
+/// Whether frames warped under frame generation also get a distortion field.
+pub(crate) fn fg_field_active() -> bool {
+    with_fg_active() && fg_field_settings().0 && !FIELD_REFUSED.load(Ordering::Relaxed)
+}
+
+/// Streamline refused a tag set with the field in it: no more fields this run.
+pub(crate) fn fg_field_refused() {
+    if !FIELD_REFUSED.swap(true, Ordering::Relaxed) {
+        tracing::warn!("frame warp: Streamline refused the distortion field tag; the field is off for this run");
+    }
+}
+
+const FIELD_HLSL: &str = r#"
+cbuffer Cb : register(b0) {
+    row_major float4x4 g_rendered_to_target;
+    float2 g_inv_size;
+    float2 g_depth_size;
+    float2 g_scale;
+    uint g_zero;
+    uint g_pad;
+};
+Texture2D<float> g_depth : register(t0);
+RWTexture2D<float4> g_field : register(u0);
+
+// Where an undistorted (rendered) pixel is shown after the warp.
+float2 forward(float2 uv) {
+    int2 p = clamp(int2(uv * g_depth_size), int2(0, 0), int2(g_depth_size) - int2(1, 1));
+    float d = g_depth.Load(int3(p, 0));
+    float4 c = mul(float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, d, 1.0), g_rendered_to_target);
+    if (c.w <= 1e-6) {
+        return uv;
+    }
+    return float2(c.x / c.w * 0.5 + 0.5, 0.5 - c.y / c.w * 0.5);
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (g_zero != 0u) {
+        g_field[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+    float2 uv = (float2(id.xy) + 0.5) * g_inv_size;
+    float2 ba = forward(uv) - uv;
+    // The inverse: a first guess, then two rounds of fixed-point refinement.
+    float2 s = uv - ba;
+    s -= forward(s) - uv;
+    s -= forward(s) - uv;
+    float2 rg = s - uv;
+    // Nothing moves by more than a tenth of the screen; such a value is a bad depth.
+    rg = clamp(rg, -0.1, 0.1);
+    ba = clamp(ba, -0.1, 0.1);
+    g_field[id.xy] = float4(rg * g_scale, ba * g_scale);
+}
+"#;
+
+#[repr(C)]
+struct FieldCb {
+    rendered_to_target: [f32; 16],
+    inv_size: [f32; 2],
+    depth_size: [f32; 2],
+    scale: [f32; 2],
+    zero: u32,
+    pad: u32,
+}
+
+const FIELD_SLOTS: u32 = 64;
+const FIELD_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
+const FIELD_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+
+struct FieldPass {
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+    heap: ID3D12DescriptorHeap,
+    cpu_base: usize,
+    gpu_base: u64,
+    step: u32,
+    next_slot: u32,
+    field: Option<ID3D12Resource>,
+    size: [u32; 2],
+    last_log: Option<Instant>,
+}
+
+// SAFETY: accessed strictly under the `field_pass` mutex.
+unsafe impl Send for FieldPass {}
+
+impl FieldPass {
+    fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
+        use windows::Win32::Graphics::Direct3D::ID3DBlob;
+        let ranges = [
+            D3D12_DESCRIPTOR_RANGE {
+                RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                NumDescriptors: 1,
+                BaseShaderRegister: 0,
+                RegisterSpace: 0,
+                OffsetInDescriptorsFromTableStart: 0,
+            },
+            D3D12_DESCRIPTOR_RANGE {
+                RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+                NumDescriptors: 1,
+                BaseShaderRegister: 0,
+                RegisterSpace: 0,
+                OffsetInDescriptorsFromTableStart: 1,
+            },
+        ];
+        let params = [
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    Constants: D3D12_ROOT_CONSTANTS {
+                        ShaderRegister: 0,
+                        RegisterSpace: 0,
+                        Num32BitValues: (size_of::<FieldCb>() / 4) as u32,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                        NumDescriptorRanges: ranges.len() as u32,
+                        pDescriptorRanges: ranges.as_ptr(),
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+        ];
+        let rs_desc = D3D12_ROOT_SIGNATURE_DESC {
+            NumParameters: params.len() as u32,
+            pParameters: params.as_ptr(),
+            NumStaticSamplers: 0,
+            pStaticSamplers: std::ptr::null(),
+            Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        };
+        let mut rs_blob: Option<ID3DBlob> = None;
+        // SAFETY: a valid root signature description; out pointer ours.
+        unsafe { D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut rs_blob, None)? };
+        let rs_blob = rs_blob.ok_or_else(windows::core::Error::empty)?;
+        // SAFETY: the blob's own bytes.
+        let root: ID3D12RootSignature = unsafe {
+            let bytes = std::slice::from_raw_parts(rs_blob.GetBufferPointer().cast::<u8>(), rs_blob.GetBufferSize());
+            device.CreateRootSignature(0, bytes)?
+        };
+        let code = crate::host::compile(FIELD_HLSL, windows::core::s!("main"), windows::core::s!("cs_5_1"))?;
+        let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+            ..Default::default()
+        };
+        // SAFETY: the root signature and the bytecode live through the call.
+        let pso: windows::core::Result<ID3D12PipelineState> = unsafe { device.CreateComputePipelineState(&desc) };
+        // SAFETY: the description's own reference, dropped once.
+        unsafe { std::mem::ManuallyDrop::drop(&mut desc.pRootSignature) };
+        let pso = pso?;
+        let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: FIELD_SLOTS * 2,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            NodeMask: 0,
+        };
+        // SAFETY: plain descriptor heap creation.
+        let heap: ID3D12DescriptorHeap = unsafe { device.CreateDescriptorHeap(&heap_desc)? };
+        // SAFETY: the heap's own handles.
+        let (cpu_base, gpu_base, step) = unsafe {
+            (
+                heap.GetCPUDescriptorHandleForHeapStart().ptr,
+                heap.GetGPUDescriptorHandleForHeapStart().ptr,
+                device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
+            )
+        };
+        Ok(Self { root, pso, heap, cpu_base, gpu_base, step, next_slot: 0, field: None, size: [0, 0], last_log: None })
+    }
+
+    fn ensure_field(&mut self, device: &ID3D12Device, size: [u32; 2]) -> Option<ID3D12Resource> {
+        if self.size == size
+            && let Some(field) = &self.field
+        {
+            return Some(field.clone());
+        }
+        // Lists that read the old one hold their own reference (`dlssfg` retires it).
+        self.field = None;
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(size[0]),
+            Height: size[1],
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: FIELD_FORMAT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: plain UAV-capable default-heap texture creation.
+        if let Err(e) = unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, FIELD_REST, None, &mut made) } {
+            tracing::warn!(error = %e, width = size[0], height = size[1], "frame warp: the distortion field texture was not made");
+            return None;
+        }
+        self.field = made;
+        self.size = size;
+        self.field.clone()
+    }
+}
+
+struct FieldState {
+    pass: Option<FieldPass>,
+    failed: bool,
+}
+
+fn field_pass() -> &'static Mutex<FieldState> {
+    static PASS: OnceLock<Mutex<FieldState>> = OnceLock::new();
+    PASS.get_or_init(|| Mutex::new(FieldState { pass: None, failed: false }))
+}
+
+fn field_depth_srv(fmt: DXGI_FORMAT) -> DXGI_FORMAT {
+    match fmt {
+        DXGI_FORMAT_D32_FLOAT | DXGI_FORMAT_R32_TYPELESS => DXGI_FORMAT_R32_FLOAT,
+        DXGI_FORMAT_D32_FLOAT_S8X24_UINT | DXGI_FORMAT_R32G8X24_TYPELESS => DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
+        DXGI_FORMAT_D24_UNORM_S8_UINT | DXGI_FORMAT_R24G8_TYPELESS => DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+        DXGI_FORMAT_D16_UNORM | DXGI_FORMAT_R16_TYPELESS => DXGI_FORMAT_R16_UNORM,
+        other => other,
+    }
+}
+
+/// Records the distortion field of the frame `record_warp` was just asked to warp
+/// on `list`: the mapping between `rendered` and the warp's target camera, or zeros
+/// when that frame was not warped. `depth` is the frame's depth copy in its state of
+/// rest (`NON_PIXEL_SHADER_RESOURCE`), `depth_size` the part of it the frame uses.
+/// The texture comes back in that same state of rest, to be tagged on `list`.
+pub(crate) fn record_distortion_field(
+    host: &Host,
+    list: &ID3D12GraphicsCommandList,
+    depth: &ID3D12Resource,
+    depth_size: [u32; 2],
+    window: [u32; 2],
+    rendered: &View,
+    mvec_scale: [f32; 2],
+) -> Option<ID3D12Resource> {
+    let target = LAST_TARGET.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if !fg_field_active() {
+        return None;
+    }
+    let mut state = field_pass().lock().unwrap_or_else(|e| e.into_inner());
+    if state.failed {
+        return None;
+    }
+    if state.pass.is_none() {
+        match FieldPass::new(&host.device) {
+            Ok(pass) => state.pass = Some(pass),
+            Err(e) => {
+                tracing::warn!(error = %e, "frame warp: the distortion field pass was not made; no field this run");
+                state.failed = true;
+                return None;
+            }
+        }
+    }
+    let pass = state.pass.as_mut()?;
+    let size = [(window[0] / 2).max(1), (window[1] / 2).max(1)];
+    let field = pass.ensure_field(&host.device, size)?;
+
+    let mvec = fg_field_settings().1;
+    let scale = if mvec {
+        let inv = |s: f32| if s.is_finite() && s.abs() > 1e-12 { 1.0 / s } else { 1.0 };
+        [inv(mvec_scale[0]), inv(mvec_scale[1])]
+    } else {
+        [1.0, 1.0]
+    };
+    let mut cb = FieldCb {
+        rendered_to_target: [0.0; 16],
+        inv_size: [1.0 / size[0] as f32, 1.0 / size[1] as f32],
+        depth_size: [depth_size[0].max(1) as f32, depth_size[1].max(1) as f32],
+        scale,
+        zero: 1,
+        pad: 0,
+    };
+    if let Some(target) = target.as_ref() {
+        cb.rendered_to_target = to_f32_16(&rendered.clip_to_clip_of(target));
+        cb.zero = 0;
+    }
+
+    let slot = pass.next_slot % FIELD_SLOTS;
+    pass.next_slot = pass.next_slot.wrapping_add(1);
+    let cpu = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu_base + ((slot * 2 + i) as usize) * (pass.step as usize) };
+    let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu_base + u64::from(slot * 2) * u64::from(pass.step) };
+    // SAFETY: a live texture of ours.
+    let depth_fmt = unsafe { depth.GetDesc() }.Format;
+    let srv_depth = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: field_depth_srv(depth_fmt),
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+    };
+    let uav_field = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: FIELD_FORMAT,
+        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
+    };
+    // SAFETY: an open list of ours; live resources; descriptors of a ring slot of our
+    // own heap; the field is left in its state of rest.
+    unsafe {
+        host.device.CreateShaderResourceView(depth, Some(&srv_depth), cpu(0));
+        host.device.CreateUnorderedAccessView(&field, None, Some(&uav_field), cpu(1));
+        list.ResourceBarrier(&[transition(&field, FIELD_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+        list.SetDescriptorHeaps(&[Some(pass.heap.clone())]);
+        list.SetComputeRootSignature(&pass.root);
+        list.SetComputeRoot32BitConstants(0, (size_of::<FieldCb>() / 4) as u32, (&raw const cb).cast(), 0);
+        list.SetComputeRootDescriptorTable(1, gpu);
+        list.SetPipelineState(&pass.pso);
+        list.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
+        list.ResourceBarrier(&[transition(&field, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, FIELD_REST)]);
+    }
+
+    let tagged = FIELD_TAGGED.fetch_add(1, Ordering::Relaxed) + 1;
+    let warped = FIELD_WARPED.fetch_add(u64::from(target.is_some()), Ordering::Relaxed) + u64::from(target.is_some());
+    if pass.last_log.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(10)) {
+        pass.last_log = Some(Instant::now());
+        tracing::info!(
+            fields = tagged,
+            with_warp = warped,
+            width = size[0],
+            height = size[1],
+            depth_format = depth_fmt.0,
+            units = if mvec { "mvec" } else { "uv" },
+            mvec_scale = format_args!("{} {}", mvec_scale[0], mvec_scale[1]),
+            "frame warp: DLSS-G distortion field"
+        );
+    }
+    Some(field)
 }
 
 #[cfg(test)]

@@ -75,6 +75,9 @@ const fn dlssg_result_ok(result: i32) -> bool {
 const BUFFER_DEPTH: u32 = 0;
 const BUFFER_MOTION_VECTORS: u32 = 1;
 const BUFFER_HUDLESS: u32 = 2;
+/// `kBufferTypeBidirectionalDistortionField`: how the final colour was distorted after the depth and
+/// the motion vectors were made (RG distorted to undistorted, BA undistorted to distorted).
+const BUFFER_DISTORTION: u32 = 50;
 
 /// `ResourceLifecycle::eOnlyValidNow`: Streamline copies the resource on
 /// the list it is tagged with.
@@ -870,8 +873,16 @@ pub(crate) struct Tag<'a> {
 
 /// Tags frame `frame`'s depth, motion vectors and (if there is one) its
 /// HUD-less picture on `list`, which runs before its present: Streamline
-/// copies each there.
-pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vectors: Tag, hudless: Option<Tag>) -> bool {
+/// copies each there. `distortion` is the distortion field of a picture
+/// warped after its depth and motion vectors were made (Frame Warp).
+pub(crate) fn tag(
+    frame: u64,
+    list: &ID3D12GraphicsCommandList,
+    depth: Tag,
+    vectors: Tag,
+    hudless: Option<Tag>,
+    distortion: Option<Tag>,
+) -> bool {
     let Some(api) = api() else { return false };
     let Some(token) = token(api, frame) else { return false };
     let resource = |t: &Tag| {
@@ -900,8 +911,9 @@ pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vect
         Some((resource(&depth), BUFFER_DEPTH, depth.extent)),
         Some((resource(&vectors), BUFFER_MOTION_VECTORS, vectors.extent)),
         hudless.as_ref().map(|h| (resource(h), BUFFER_HUDLESS, h.extent)),
+        distortion.as_ref().map(|d| (resource(d), BUFFER_DISTORTION, d.extent)),
     ];
-    let mut tags = std::array::from_fn::<ResourceTag, 3, _>(|_| ResourceTag {
+    let mut tags = std::array::from_fn::<ResourceTag, 4, _>(|_| ResourceTag {
         base: Base::new(Guid(0x4c6a5aad, 0xb445, 0x496c, [0x87, 0xff, 0x1a, 0xf3, 0x84, 0x5b, 0xe6, 0x53]), 1),
         resource: std::ptr::null_mut(),
         kind: 0,

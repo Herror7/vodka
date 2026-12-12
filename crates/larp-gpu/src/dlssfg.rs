@@ -1841,6 +1841,7 @@ fn streamline_frame(
     let stretch = size != window;
     let mut tagged = false;
     let mut warped_for_present: Option<ID3D12Resource> = None;
+    let mut distortion: Option<ID3D12Resource> = None;
     let ran = p.run(host, |list| {
         // SAFETY: an open list of ours; the title's picture read where its
         // layout holds a copy's read or bracketed to where one does; our
@@ -1879,6 +1880,19 @@ fn streamline_frame(
                     } else {
                         None
                     };
+                    // The warp moved the picture and not the depth and the motion vectors:
+                    // DLSS-G is told by how much (zeros for a frame left unwarped).
+                    if crate::framewarp::with_fg_active() {
+                        distortion = crate::framewarp::record_distortion_field(
+                            host,
+                            list,
+                            &inputs.copies.depth,
+                            inputs.render,
+                            window,
+                            &view,
+                            constants.mvec_scale,
+                        );
+                    }
                     let copy_from = fw_src.as_ref().unwrap_or(&shown.texture);
                     list.ResourceBarrier(&[transition(kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
                     list.CopyResource(kept, copy_from);
@@ -1891,27 +1905,41 @@ fn streamline_frame(
             }
         }
         let extent = |w: u32, h: u32| crate::streamline::Extent { top: 0, left: 0, width: w, height: h };
-        tagged = crate::streamline::tag(
-            frame,
-            list,
-            crate::streamline::Tag {
-                texture: &inputs.copies.depth,
-                state: INPUT_REST.0 as u32,
-                extent: extent(inputs.render[0], inputs.render[1]),
-            },
-            crate::streamline::Tag {
-                texture: &inputs.copies.vectors,
-                state: INPUT_REST.0 as u32,
-                extent: extent(inputs.vectors_size[0], inputs.vectors_size[1]),
-            },
-            hudless.as_ref().map(|kept| crate::streamline::Tag {
-                texture: kept,
-                state: PICTURE_REST.0 as u32,
-                extent: extent(window[0], window[1]),
-            }),
-        );
+        let tag_with = |field: Option<&ID3D12Resource>| {
+            crate::streamline::tag(
+                frame,
+                list,
+                crate::streamline::Tag {
+                    texture: &inputs.copies.depth,
+                    state: INPUT_REST.0 as u32,
+                    extent: extent(inputs.render[0], inputs.render[1]),
+                },
+                crate::streamline::Tag {
+                    texture: &inputs.copies.vectors,
+                    state: INPUT_REST.0 as u32,
+                    extent: extent(inputs.vectors_size[0], inputs.vectors_size[1]),
+                },
+                hudless.as_ref().map(|kept| crate::streamline::Tag {
+                    texture: kept,
+                    state: PICTURE_REST.0 as u32,
+                    extent: extent(window[0], window[1]),
+                }),
+                field.map(|field| crate::streamline::Tag {
+                    texture: field,
+                    state: INPUT_REST.0 as u32,
+                    extent: extent((window[0] / 2).max(1), (window[1] / 2).max(1)),
+                }),
+            )
+        };
+        tagged = tag_with(distortion.as_ref());
+        if !tagged && distortion.is_some() {
+            // Not at the cost of frame generation: once more without the field, and no more fields.
+            crate::framewarp::fg_field_refused();
+            distortion = None;
+            tagged = tag_with(None);
+        }
     });
-    p.retire(Box::new((hudless.clone(), inputs.copies.clone())));
+    p.retire(Box::new((hudless.clone(), inputs.copies.clone(), distortion)));
     if !ran || !tagged {
         *held(&SL_WARPED) = None;
         return off(&mut earlier, &FAILED[Generator::Dlss.index()], "tag_failed");
