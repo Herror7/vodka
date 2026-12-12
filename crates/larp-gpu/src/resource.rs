@@ -1119,6 +1119,8 @@ struct Resource {
 /// (console memory outlives the object; a host texture must outlive the
 /// lists that name it).
 pub(crate) struct HostTexture {
+    /// Pooled, single-subresource R11G11B10 render target with UAV access (shoreline fix).
+    pub(crate) shore_target: bool,
     pub(crate) texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     /// For a title texture's host copy: the layout the title's barriers in
     /// the lists submitted so far left each subresource in, as the host
@@ -1874,6 +1876,32 @@ fn host_bytes(desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -
     unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
 }
 
+fn shore_candidate(d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -> bool {
+    use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::DXGI_FORMAT_R11G11B10_FLOAT};
+    let need = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && d.Format == DXGI_FORMAT_R11G11B10_FLOAT && (d.Flags & need) == need
+        && d.SampleDesc.Count == 1 && d.MipLevels == 1 && d.DepthOrArraySize == 1
+        && d.Width <= 2048 && d.Height <= 1080
+}
+
+#[test]
+fn shore_candidate_excludes_arrays_mips_and_other_formats() {
+    use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
+    let d = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 744, Height: 416,
+        DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Format: DXGI_FORMAT_R11G11B10_FLOAT,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    assert!(shore_candidate(&d));
+    assert!(!shore_candidate(&D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..d }));
+    assert!(!shore_candidate(&D3D12_RESOURCE_DESC { MipLevels: 2, ..d }));
+    assert!(!shore_candidate(&D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R16G16B16A16_FLOAT, ..d }));
+    assert!(!shore_candidate(&D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..d }));
+}
+
 impl HostTexture {
     /// The host copy of a title texture, made in host layout `layout`.
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> HostTexture {
@@ -1885,6 +1913,7 @@ impl HostTexture {
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         HostTexture {
             layouts: std::sync::Mutex::new(Layouts { all: layout, each: Vec::new() }),
+            shore_target: shore_candidate(&desc) && crate::poolheap::placed(&texture),
             shape: shape_of(&texture, &desc),
             texture,
             bytes,

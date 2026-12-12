@@ -19,7 +19,13 @@
 //! (`crate::barriers` passes them unchanged), which is what D3D12 asks of
 //! resources that share memory. Two resources the title does not have
 //! share get no such barriers between them, however far apart their passes
-//! are, so they never overlap here. The title's pages cannot be followed
+//! are, so they never overlap here. One thing the records do not give: a
+//! texture taken into unordered access with a discard is read by the
+//! title's shaders where they have not written it, and there it shows the
+//! bytes of whatever shares its memory (#1816: a 640x360 R11G11B10 water
+//! target over a 512x512 RGBA32F texture, blue at the water's edges).
+//! Such a discard is given zeros
+//! (`crate::barriers` `title_groups`). The title's pages cannot be followed
 //! page by page: it gives a resource pages that are not next to each
 //! other, and a placed resource is one range of its heap. So the layer
 //! packs them itself under the restriction, which came to 387 MiB for
@@ -285,15 +291,30 @@ pub(crate) fn refused() {
     COUNT[REFUSED].fetch_add(1, Relaxed);
 }
 
+/// The private data under which a placed resource holds its heap ([`hold`]).
+// {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
+const HELD: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
+
+/// Whether `resource` lies in a heap of the pool ([`hold`]), where its
+/// memory may be another member's too.
+pub(crate) fn placed(resource: &ID3D12Resource) -> bool {
+    let mut size = 0;
+    // SAFETY: a plain query of a live object for the size of what it holds.
+    // (Found is S_OK, or the too-small-buffer answer where a runtime gives
+    // that to a query for the size.)
+    match unsafe { resource.GetPrivateData(&HELD, &mut size, None) } {
+        Ok(()) => true,
+        Err(e) => e.code() == windows::Win32::Graphics::Dxgi::DXGI_ERROR_MORE_DATA,
+    }
+}
+
 /// `resource`, placed in `heap`, holds it until the host destroys it.
 /// `false` where it cannot be made to (said once): the caller lets the
 /// resource go and makes the copy on its own.
 pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
-    // {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
-    const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
     // SAFETY: a plain call on a live object; the host takes a reference of
     // its own to the heap and releases it when it destroys the resource.
-    match unsafe { resource.SetPrivateDataInterface(&KEY, heap) } {
+    match unsafe { resource.SetPrivateDataInterface(&HELD, heap) } {
         Ok(()) => true,
         Err(e) => {
             static SAID: std::sync::Once = std::sync::Once::new();
