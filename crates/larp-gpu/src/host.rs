@@ -19594,3 +19594,100 @@ mod removal_report_tests {
         assert_eq!(plane_range([3, 2, 0, 1, 0, 1], shape), None);
     }
 }
+
+impl HostList {
+    /// Behind the first half of a barrier of the title's that takes the
+    /// subresources `sub` of `copy`, a texture in the alias pool's heap,
+    /// into unordered access with a discard (`crate::barriers`
+    /// `title_groups`, which has them where a copy writes them): each is
+    /// set to zero from a buffer of zeros ([`Host::texture_zeros`]). What the
+    /// title's shaders then read without having written it is zero, not
+    /// the bytes of the resource the texture shares its memory with.
+    pub(crate) fn zero(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, _sub: [u32; 6]) {
+        let Some(host) = host() else { return };
+        debug_assert_eq!(copy.shape(), [1, 1, 1]);
+        // SAFETY: a plain query on a live texture.
+        let desc = unsafe { copy.texture.GetDesc() };
+        crate::cardzones::own(self, "layer: zeros behind a discard");
+        {
+            let index = 0u32;
+            let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            let mut bytes = 0;
+            // SAFETY: a plain query of the device.
+            unsafe {
+                host.device.GetCopyableFootprints(&desc, index, 1, 0, Some(&mut footprint), None, None, Some(&mut bytes));
+            }
+            if bytes == 0 || bytes > 16 << 20 { return; }
+            let Some(zeros) = host.texture_zeros(bytes) else { return };
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: a borrowed pointer the location never releases.
+                pResource: unsafe { std::mem::transmute_copy(&copy.texture) },
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: index },
+            };
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: as above.
+                pResource: unsafe { std::mem::transmute_copy(&zeros) },
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+            };
+            // SAFETY: an open list, a live texture the list holds
+            // (`HostList::stated`) and a buffer that is never let go.
+            unsafe { self.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+
+        }
+    }
+
+}
+
+impl Host {
+    /// A device-local buffer of at least `bytes` zeros, the source of the
+    /// copies that zero a texture ([`HostList::zero`]; [`Host::zeros`] is
+    /// too short for a subresource in one copy), counted with the
+    /// textures: committed, which D3D12 makes zeroed, and written by
+    /// nothing. Made at the first ask, 1 MiB or more, and a larger one
+    /// when one is asked for; none is let go, since lists recorded with
+    /// each may be in the air.
+    fn texture_zeros(&self, bytes: u64) -> Option<ID3D12Resource> {
+        static ZEROS: std::sync::Mutex<Vec<(u64, ID3D12Resource)>> = std::sync::Mutex::new(Vec::new());
+        let mut zeros = ZEROS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, buffer)) = zeros.iter().find(|(size, _)| *size >= bytes) {
+            return Some(buffer.clone());
+        }
+        let size = bytes.next_power_of_two().max(1 << 20);
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a device-local buffer.
+        let made = unsafe {
+            self.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
+        };
+        match (made, buffer) {
+            (Ok(()), Some(buffer)) => {
+                crate::hostmem::committed(Pool::Textures, &heap, &buffer);
+                note_buffer("zeros", &buffer, size);
+                zeros.push((size, buffer.clone()));
+                Some(buffer)
+            }
+            (made, _) => {
+                tracing::warn!(error = ?made.err(), size, "host buffers: no buffer of zeros");
+                None
+            }
+        }
+    }
+}
