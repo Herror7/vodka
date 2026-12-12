@@ -62,6 +62,13 @@ static WITH_FG: AtomicBool = AtomicBool::new(false);
 /// Default 1.9 deg keeps `nvngx_latewarp.dll` on its clean single-pass gather kernel (<2.0 deg).
 static MAX_DEG_BITS: AtomicU32 = AtomicU32::new(1.9f32.to_bits());
 static INPUT_DELAY_MS_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
+/// How much of the inferred orbit the warp follows (`LARP_FRAME_WARP_ORBIT`, 0 to 1; 1 unless set).
+/// At 1 the eye is moved around the pivot as it turns, which uncovers a strip beside every near
+/// thing (the character first of all) that the runtime has no picture for: it leaves the old
+/// pixels there behind a dotted fade. At 0 the warp only turns: no pixel depends on its depth,
+/// nothing is uncovered inside the picture, and the character leans with the turn by at most
+/// the warp's angle until the next frame of the title's.
+static ORBIT_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 
 /// Lock states:
 /// - `BLOCK_LOCKED`: set by `mouselook` when `LookInputBlock` locks camera look (cutscenes/minigames).
@@ -111,6 +118,14 @@ pub fn init_from_env() {
             && ms.is_finite()
         {
             INPUT_DELAY_MS_BITS.store(ms.clamp(0.0, 50.0).to_bits(), Ordering::Relaxed);
+        }
+        if let Ok(v) = std::env::var("LARP_FRAME_WARP_ORBIT")
+            && let Ok(part) = v.trim().parse::<f32>()
+            && part.is_finite()
+        {
+            let part = part.clamp(0.0, 1.0);
+            ORBIT_BITS.store(part.to_bits(), Ordering::Relaxed);
+            tracing::info!(part, "frame warp: the part of the orbit the warp follows (LARP_FRAME_WARP_ORBIT)");
         }
     });
 }
@@ -1478,7 +1493,8 @@ pub(crate) fn record_warp(
     }
     let output = eng.output.as_ref()?.clone();
 
-    let target_view = orbit_view(&inputs.view, dyaw, dpitch, pred.radius);
+    let orbit = f32::from_bits(ORBIT_BITS.load(Ordering::Relaxed)) as f64;
+    let target_view = orbit_view(&inputs.view, dyaw, dpitch, pred.radius * orbit);
 
     eng.frame_counter = eng.frame_counter.wrapping_add(1);
     if eng.timer.is_none() {
