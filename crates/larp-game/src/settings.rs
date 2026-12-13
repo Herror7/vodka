@@ -69,6 +69,8 @@ pub enum Target {
     /// How the presentation window is shown (`larp_gpu::ask_display_mode`):
     /// 0 windowed, 1 borderless fullscreen (default; Alt+Enter toggles).
     DisplayMode,
+    /// Host presentation policy, independent of the title's sync_interval.
+    DisplaySync,
     /// HDR10 output (`larp_gpu::hdr::ask_hdr`): 0 off (SDR), 1 on (HDR10).
     Hdr,
     /// Composite draw distance scale (`lod_scale`, `grass_lod`, and inverse
@@ -103,6 +105,7 @@ impl Target {
             Target::FirstPersonFov => Some("game"),
             Target::ScreenEffect(_) => Some("on"),
             Target::DisplayMode => Some("borderless"),
+            Target::DisplaySync => Some("no tearing"),
             Target::Hdr => Some("off"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
         }
@@ -127,6 +130,7 @@ impl Target {
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)
             | Target::DisplayMode
+            | Target::DisplaySync
             | Target::Hdr
             | Target::CrowdDensity
             | Target::TrafficDensity
@@ -416,6 +420,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("borderless", 1.0), c("windowed", 0.0)],
         when: When::Now,
         env: Some("LARP_DISPLAY_MODE"),
+    },
+    Setting {
+        key: "display_sync",
+        page: Page::Picture,
+        label: "Display sync",
+        about: "VRR limits FPS below the display refresh rate. Enable FreeSync or G-SYNC on the monitor and in the driver first.",
+        target: Target::DisplaySync,
+        choices: &[c("vrr", 1.0), c("vsync", 2.0), c("tearing", 3.0)],
+        when: When::Now,
+        env: Some("LARP_DISPLAY_SYNC"),
     },
     Setting {
         key: "hdr",

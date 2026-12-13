@@ -1,6 +1,10 @@
 // Traduction française du lanceur VODKA.
 // La clé est le texte anglais source ; utilisez les mêmes arguments numérotés ({0}, {1}…) dans la traduction.
 export default {
+  "Display sync": "Synchronisation de l’affichage",
+  "No tearing": "Sans déchirure",
+  "VRR (FreeSync / G-SYNC)": "VRR (FreeSync / G-SYNC)",
+  "Enable FreeSync or G-SYNC on your monitor and in the driver first. VRR caps FPS below the refresh rate, including generated frames.": "Activez d’abord FreeSync ou G-SYNC sur l’écran et dans le pilote. Le VRR limite les FPS sous la fréquence de rafraîchissement, images générées comprises.",
   "Aircraft Pitch Forward": "Piquer",
   "Lower the nose. Bind both pitch directions to use forward/back for throttle.": "Baisse le nez de l’appareil. Assignez les deux sens du tangage pour régler la poussée avec les touches avancer et reculer.",
   "Aircraft Pitch Back": "Cabrer",

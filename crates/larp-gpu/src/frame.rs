@@ -62,6 +62,9 @@ fn sleep_then_spin(wait: Duration) {
 
 struct Clock {
     start: Instant,
+    /// Keep the title's interval to restore it after a live VRR, monitor
+    /// or frame generation change.
+    requested: Duration,
     interval: Duration,
     /// The tick number at `start` (ticks go on across interval changes).
     first: u64,
@@ -119,7 +122,7 @@ pub fn apply_live_fps(fps: Option<u32>) {
     set_clock_interval(interval);
 }
 
-fn set_clock_interval(interval: Duration) {
+fn set_clock_interval(requested: Duration) {
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
         .iter()
@@ -128,9 +131,24 @@ fn set_clock_interval(interval: Duration) {
         .unwrap_or(0);
     *clock() = Some(Clock {
         start: Instant::now(),
-        interval,
+        requested,
+        interval: crate::display_sync::interval(requested),
         first,
     });
+}
+
+impl Clock {
+    /// Preserve the time already spent on this tick when a frame
+    /// generator pauses or resumes partway through a frame.
+    fn retime(&mut self, now: Instant, interval: Duration) {
+        if self.interval != interval {
+            let elapsed = now.duration_since(self.start).as_nanos();
+            let previous = self.interval.as_nanos().max(1);
+            self.first += (elapsed / previous) as u64;
+            self.start = now - Duration::from_nanos((elapsed % previous) as u64);
+            self.interval = interval;
+        }
+    }
 }
 
 fn effective_interval_us(asked_us: u32) -> Duration {
@@ -201,12 +219,15 @@ fn last(kind: u32) -> &'static AtomicU64 {
 /// let the next one end on the same tick), and how long until it.
 fn next_tick(kind: u32) -> (u64, Duration) {
     let mut clock = clock();
+    let now = Instant::now();
     let c = clock.get_or_insert_with(|| Clock {
-        start: Instant::now(),
+        start: now,
+        requested: SIXTIETH,
         interval: SIXTIETH,
         first: 0,
     });
-    let elapsed = c.start.elapsed().as_nanos();
+    c.retime(now, crate::display_sync::interval(c.requested));
+    let elapsed = now.duration_since(c.start).as_nanos();
     let interval = c.interval.as_nanos().max(1);
     let tick =
         (c.first + (elapsed / interval + 1) as u64).max(last(kind).load(Ordering::Relaxed) + 1);
@@ -334,6 +355,20 @@ mod tests {
         assert_eq!(paced_start(Some(t), SIXTIETH, t + Duration::from_millis(17)), t + SIXTIETH);
         assert_eq!(paced_start(Some(t), SIXTIETH, late), late);
         assert_eq!(paced_start(Some(late), SIXTIETH, late), late + SIXTIETH);
+    }
+
+    #[test]
+    fn changing_the_display_cap_keeps_ticks_and_the_time_already_spent() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let mut clock = Clock { start, requested: ms(10), interval: ms(10), first: 12 };
+        clock.retime(start + ms(34), ms(20));
+        assert_eq!((clock.first, clock.start), (15, start + ms(30)));
+        clock.retime(start + ms(55), clock.requested);
+        assert_eq!((clock.first, clock.start), (16, start + ms(50)));
+        assert_eq!(clock.interval, ms(10));
+        clock.retime(start + ms(80), clock.requested);
+        assert_eq!((clock.first, clock.start), (16, start + ms(50)));
     }
 
     #[test]

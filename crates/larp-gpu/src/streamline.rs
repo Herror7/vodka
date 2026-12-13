@@ -1090,7 +1090,7 @@ pub(crate) fn dlssg_state() -> Option<(u32, u32, u32)> {
         if VSYNC_SUPPORTED.swap(encoded, Relaxed) != encoded {
             tracing::info!(
                 dlssg_vsync_supported = vsync_ok,
-                vsync_requested = crate::host::vsync_requested(),
+                vsync_requested = crate::display_sync::vsync_requested(),
                 "Streamline: DLSS-G VSync support reported"
             );
         }

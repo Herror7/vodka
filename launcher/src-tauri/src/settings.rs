@@ -120,6 +120,23 @@ pub fn load(data_dir: &Path) -> Result<Values> {
     Ok(parse(&read_optional(&path(data_dir))?))
 }
 
+/// A previous launcher's explicit VSync preference loses to any F10
+/// selection, including a reset to default. Leave unrelated lines alone.
+pub fn migrate_vsync(data_dir: &Path) -> Result<()> {
+    ensure!(data_dir.is_absolute() && data_dir.is_dir(), "Missing data directory");
+    let path = path(data_dir);
+    let text = read_optional(&path)?;
+    ensure!(!text.contains('\0'), "Invalid settings.ini");
+    if text.trim_start_matches('\u{feff}').lines().filter_map(entry)
+        .any(|(key, _)| key == "display_sync")
+    {
+        return Ok(());
+    }
+    let changes = Values::from([("display_sync".into(), "vsync".into())]);
+    let after = rewrite_settings(&text, &changes, false)?;
+    atomic_write(&path, after.as_bytes())
+}
+
 fn comment_only(line: &str) -> Option<String> {
     let (_, value) = line.split_once('=')?;
     let i = value.find([';', '#'])?;
@@ -128,6 +145,10 @@ fn comment_only(line: &str) -> Option<String> {
 }
 
 fn rewrite(text: &str, changes: &Values) -> Result<String> {
+    rewrite_settings(text, changes, true)
+}
+
+fn rewrite_settings(text: &str, changes: &Values, clean_defaults: bool) -> Result<String> {
     let defs: HashMap<_, _> = SETTINGS.iter().filter(|def| !def.ini_only()).map(|def| (def.key, def)).collect();
     for (key, value) in changes {
         let def = defs
@@ -198,9 +219,9 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
             } else if let Some(comment) = comment_only(line) {
                 out.push(comment);
             }
-        } else if def.at_launch()
+        } else if clean_defaults && (def.at_launch()
             || explicit_defaults.contains(key)
-            || value.eq_ignore_ascii_case(DEFAULT)
+            || value.eq_ignore_ascii_case(DEFAULT))
         {
             if let Some(comment) = comment_only(line) {
                 out.push(comment);
@@ -264,6 +285,23 @@ pub fn save(data_dir: &Path, changes: &Values) -> Result<Values> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_sync_round_trips_without_changing_the_title_clock() {
+        let key = "display_sync";
+        let def = definitions().into_iter().find(|d| d.key == key).unwrap();
+        assert_eq!(def.default_detail, Some("no tearing"));
+        assert!(!def.launch_only && !def.advanced);
+        assert_eq!(def.choices, ["vrr", "vsync", "tearing"]);
+        let text = "[picture]\nframe_rate = 40\nsync_interval = 2\n";
+        let change = |value: &str| Values::from([(key.into(), value.into())]);
+        for mode in def.choices {
+            let saved = rewrite(text, &change(mode)).unwrap();
+            assert_eq!(parse(&saved)[key], mode);
+            assert_eq!(rewrite(&saved, &change("default")).unwrap(), text);
+        }
+        assert!(rewrite(text, &change("unknown")).is_err());
+    }
 
     #[test]
     fn first_person_fov_has_a_distinct_default_and_preserves_camera_mode() {

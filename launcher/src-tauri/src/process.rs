@@ -466,6 +466,10 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
 
     let launch = &config.launch;
     let saved_settings = crate::settings::load(&paths.data_dir).unwrap_or_default();
+    // The INI may have been read-only during the one-time migration.
+    if launch.legacy_vsync == Some(true) && !saved_settings.contains_key("display_sync") {
+        child.env("LARP_VSYNC", "1");
+    }
     let xess_fg_mult = if saved_settings
         .get("frame_generator")
         .map(String::as_str)
@@ -556,12 +560,6 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     }
     if !launch.game_language.is_empty() && launch.game_language != "auto" {
         child.env("LARP_GAME_LANGUAGE", &launch.game_language);
-    }
-    if !launch.allow_tearing {
-        child.env("LARP_NO_TEARING", "1");
-    }
-    if launch.vsync {
-        child.env("LARP_VSYNC", "1");
     }
     if !launch.async_compute {
         child.env("LARP_ASYNC_COMPUTE", "0");
@@ -2156,7 +2154,7 @@ mod tests {
     fn every_key_prepare_command_sets_is_managed() {
         let literals = prepare_command_literal_keys();
         // (a sanity check that the scan found the body: these are set on every launch)
-        for key in ["LARP_LOG", "LARP_GAME_DIR", "LARP_RT", "LARP_NO_TEARING", "LARP_XESS_FG", "LARP_XESS_PATH"] {
+        for key in ["LARP_LOG", "LARP_GAME_DIR", "LARP_RT", "LARP_XESS_FG", "LARP_XESS_PATH"] {
             assert!(literals.iter().any(|k| k == key), "{key} not found in prepare_command");
         }
         for key in &literals {
@@ -2195,7 +2193,6 @@ mod tests {
         launch.dlss_preset = "k".into();
         launch.dlss_int8 = "m-int8".into();
         launch.ultimate_edition = true;
-        launch.allow_tearing = false;
         launch.ds_input = PlayStationInput::Native;
         launch.ds_triggers = false;
         launch.ds_haptics = false;
@@ -2212,9 +2209,12 @@ mod tests {
             .map(|(key, _)| key.to_string_lossy().to_ascii_uppercase())
             .filter(|key| key.starts_with("LARP_"))
             .collect();
+        for key in ["LARP_DISPLAY_SYNC", "LARP_NO_TEARING", "LARP_VSYNC"] {
+            assert!(is_managed_larp_env(key));
+            assert!(!set.iter().any(|k| k == key), "{key} would override F10");
+        }
         for key in [
             "LARP_RESOLUTION",
-            "LARP_NO_TEARING",
             "LARP_MIP_BIAS",
             "LARP_KEPT_MIPS_MB",
             "LARP_DSTORAGE_CACHE_GB",

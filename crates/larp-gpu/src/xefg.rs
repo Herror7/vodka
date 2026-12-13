@@ -595,6 +595,7 @@ fn set_enabled(api: &Api, r: &mut Running, on: bool) {
         if !on {
             r.meter.pauses += 1;
             SHOWN_EACH.store(0, Relaxed);
+            crate::display_sync::generated(0);
         }
     }
 }
@@ -638,6 +639,7 @@ pub(crate) fn after_present() {
         set_enabled(api, r, false);
         return;
     }
+    crate::display_sync::generated(status.frames_presented.saturating_sub(1));
     if status.frames_presented > 1 {
         if GENERATED.fetch_add(u64::from(status.frames_presented - 1), Relaxed) == 0 {
             tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating");

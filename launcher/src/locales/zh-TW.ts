@@ -1,6 +1,10 @@
 // Traditional Chinese launcher translations.
 // Adapted from the Simplified Chinese catalog with OpenCC and Taiwan-specific wording.
 export default {
+  "Display sync": "顯示同步",
+  "No tearing": "無畫面撕裂",
+  "VRR (FreeSync / G-SYNC)": "VRR (FreeSync / G-SYNC)",
+  "Enable FreeSync or G-SYNC on your monitor and in the driver first. VRR caps FPS below the refresh rate, including generated frames.": "請先在螢幕和驅動程式中啟用 FreeSync 或 G-SYNC。VRR 會將影格率（含生成的影格）限制在螢幕更新率以下。",
   "Aircraft Pitch Forward": "機頭下俯",
   "Lower the nose. Bind both pitch directions to use forward/back for throttle.": "壓低機頭。為兩個俯仰方向都綁定按鍵後，即可用前進和後退鍵控制油門。",
   "Aircraft Pitch Back": "機頭上仰",

@@ -99,8 +99,9 @@ pub struct LaunchOptions {
     pub game_language: String,
     pub ultrawide: bool,
     pub disable_native_mods: bool,
-    pub allow_tearing: bool,
-    pub vsync: bool,
+    // Retain an old VSync preference only until its settings.ini is writable.
+    #[serde(rename = "vsync", skip_serializing_if = "Option::is_none")]
+    pub legacy_vsync: Option<bool>,
     pub async_compute: bool,
     pub weather_fix: bool,
     pub gpu_crash_diagnostics: bool,
@@ -139,8 +140,7 @@ impl Default for LaunchOptions {
             game_language: "auto".into(),
             ultrawide: false,
             disable_native_mods: false,
-            allow_tearing: true,
-            vsync: false,
+            legacy_vsync: None,
             async_compute: true,
             weather_fix: false,
             gpu_crash_diagnostics: false,
@@ -296,6 +296,14 @@ impl Config {
                     .ok()
                     .and_then(|exe| exe.parent().map(Path::to_owned));
                 let mut dirty = migrate_core_exe(&mut config.paths, beside.as_deref());
+                // allowTearing was true by default. It cannot tell us whether
+                // a player has VRR enabled. Only migrate the VSync opt-in.
+                if let Some(vsync) = config.launch.legacy_vsync
+                    && (!vsync || settings::migrate_vsync(&config.paths.data_dir).is_ok())
+                {
+                    config.launch.legacy_vsync = None;
+                    dirty = true;
+                }
                 let clamped = config.launch.subrender_workers.clamp(5, 8);
                 if clamped != config.launch.subrender_workers {
                     config.launch.subrender_workers = clamped;
@@ -635,6 +643,36 @@ mod tests {
             config.validate().unwrap_err().to_string(),
             "Choose a supported DLSS INT8 mode"
         );
+    }
+
+    #[test]
+    fn old_sync_switches_never_opt_into_tearing_or_replace_an_ini_choice() {
+        for (vsync, existing, expected) in [
+            (false, "", None),
+            (true, "", Some("vsync")),
+            (true, "display_sync = vrr\n", Some("vrr")),
+            (true, "display_sync = default\n", None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let path = root.join("launcher-config.json");
+            let json = serde_json::json!({
+                "paths": { "dataDir": root },
+                "launch": { "allowTearing": true, "vsync": vsync }
+            });
+            fs::write(&path, json.to_string()).unwrap();
+            let ini = format!("[picture]\nframe_rate = 30\nhdr = default\n{existing}");
+            settings::atomic_write(&settings::path(root), ini.as_bytes()).unwrap();
+            let loaded = Config::load(root).unwrap();
+            assert_eq!(loaded.launch.legacy_vsync, None);
+            let values = settings::load(root).unwrap();
+            assert_eq!(values.get("display_sync").map(String::as_str), expected);
+            assert_eq!(values["frame_rate"], "30");
+            let ini = fs::read_to_string(settings::path(root)).unwrap();
+            assert!(ini.contains("hdr = default"));
+            assert_eq!(ini.matches("[picture]").count(), 1);
+            assert!(!fs::read_to_string(&path).unwrap().contains("allowTearing"));
+        }
     }
 
     #[test]

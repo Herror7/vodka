@@ -86,6 +86,11 @@ impl Opt {
     fn text(&self, pick: Pick) -> String {
         match pick {
             None if self.def.target == Target::FirstPersonFov => "Game default".to_owned(),
+            Some(i) if self.def.target == Target::DisplaySync => match self.def.choices[i].text {
+                "vrr" => "FreeSync / G-SYNC",
+                "vsync" => "VSync",
+                _ => "Allow tearing",
+            }.to_owned(),
             Some(i) if self.def.target == Target::FirstPersonFov => format!("{} deg", self.def.choices[i].text),
             Some(i) if matches!(self.def.target, Target::Upscaler) && self.def.choices[i].text == "off" => {
                 "Game Default (TAAU)".to_owned()
@@ -225,7 +230,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             _ => None,
         },
         // One of the option's own values, by its text.
-        Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::Reflex | Target::DisplaySync => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         Target::FrameWarp => larp_gpu::framewarp::Mode::parse(&text).map(|m| f64::from(m as u8)),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
         // to each frame, 3 two, 4 three.
@@ -313,6 +318,15 @@ fn ours(target: Target, value: Option<f64>) {
         }
         // Borderless fullscreen by default unless windowed is chosen.
         Target::DisplayMode => larp_gpu::ask_display_mode(value.is_none_or(|v| v >= 0.5)),
+        Target::DisplaySync => {
+            use larp_gpu::display_sync::Mode;
+            larp_gpu::display_sync::ask(match value {
+                Some(1.0) => Mode::Vrr,
+                Some(2.0) => Mode::Vsync,
+                Some(3.0) => Mode::Tearing,
+                _ => Mode::Default,
+            });
+        }
         Target::Hdr => larp_gpu::hdr::ask_hdr(value.is_some_and(|v| v >= 0.5)),
         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
@@ -334,6 +348,7 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::DisplayMode => larp_gpu::display_mode_status(),
+        Target::DisplaySync => larp_gpu::display_sync::status(),
         Target::Hdr => larp_gpu::hdr::status(),
         Target::CrowdDensity => crate::population::crowd_status(),
         Target::TrafficDensity => crate::population::traffic_status(),
@@ -717,6 +732,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)
             | Target::DisplayMode
+            | Target::DisplaySync
             | Target::Hdr
             | Target::DrawScale
             | Target::CrowdDensity
@@ -755,6 +771,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)
             | Target::DisplayMode
+            | Target::DisplaySync
             | Target::Hdr
             | Target::DrawScale
             | Target::CrowdDensity
@@ -1187,6 +1204,55 @@ fn thread() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_sync_cycles_live_in_picture_and_preserves_title_settings() {
+        use std::fs;
+        // F10 state and the host's presentation policy are process-wide.
+        const CHILD: &str = "LARP_TEST_DISPLAY_SYNC";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, "1")
+                .env_remove("LARP_DISPLAY_SYNC")
+                .env_remove("LARP_VSYNC")
+                .output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("1 passed;"), "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        let path = std::env::temp_dir().join(format!("larp-display-sync-{}.ini", std::process::id()));
+        let text = "[picture]\ndisplay_sync = default\nframe_rate = 40\nsync_interval = 2\n";
+        fs::write(&path, text).unwrap();
+        load(path.clone());
+        let press = |action| {
+            assert!(input(action, true));
+            input(0, false);
+        };
+        let row = SETTINGS.iter()
+            .filter(|s| s.page == larp_game::settings::Page::Picture && !s.at_launch() && !s.ini_only())
+            .position(|s| s.target == Target::DisplaySync).unwrap();
+        press(TOGGLE);
+        for _ in 0..row {
+            press(DOWN);
+        }
+        for mode in ["vrr", "vsync", "tearing", "default"] {
+            press(CONFIRM);
+            press(RIGHT);
+            press(CONFIRM);
+            assert_eq!(fs::read_to_string(&path).unwrap(), text.replace("default", mode));
+            assert!(!QUEUED.load(Ordering::Acquire));
+            let status = ours_status(Target::DisplaySync);
+            // No swap chain in this test, so both immediate modes fall back.
+            assert!(status.starts_with(match mode {
+                "vsync" => "VSync",
+                "default" => "No tearing",
+                _ => "Unavailable",
+            }), "{status}");
+        }
+        press(TOGGLE);
+        fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn panel_scale_env_takes_a_percent_or_a_factor_within_bounds() {

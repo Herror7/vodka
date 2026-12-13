@@ -166,18 +166,6 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
-    key: 'allowTearing',
-    label: 'Allow tearing',
-    description: 'Reduces input delay. Turn off if you see horizontal lines.',
-    control: 'toggle',
-  },
-  {
-    key: 'vsync',
-    label: 'VSync',
-    description: 'Prevents screen tearing but can add input delay.',
-    control: 'toggle',
-  },
-  {
     key: 'gameLanguage',
     label: 'Game Language',
     description: 'Changes game text and subtitles.',
@@ -455,8 +443,7 @@ export const graphicsTabFields: string[] = [
   'hdr',
   'resolution',
   'ultrawide',
-  'allowTearing',
-  'vsync',
+  'display_sync',
   'frame_rate',
   'texture_detail',
   'gamma',
@@ -526,6 +513,7 @@ export const advancedOverrideFields: string[] = ['mfgUnlocker', 'ultimateEdition
 /** Friendly player-facing description overrides for common settings.ini fields. */
 export const friendlyDescriptions: Record<string, string> = {
   display_mode: 'Press Alt+Enter to switch between windowed and borderless.',
+  display_sync: 'Enable FreeSync or G-SYNC on your monitor and in the driver first. VRR caps FPS below the refresh rate, including generated frames.',
   hdr: 'Turn on HDR in Windows first. Restart the game to apply.',
   resolution: 'Higher resolutions look sharper and use more video memory.',
   frame_rate: 'Limits FPS for steadier motion.',

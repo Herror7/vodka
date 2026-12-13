@@ -950,7 +950,7 @@ fn show(s: &mut State) {
             (Some((text, _)), Some(var)) => (
                 format!("Fixed by {var}={text} in the environment; the file's value is not used."),
                 Tone::Fixed,
-                if o.def.target == Target::UpscalerScale {
+                if matches!(o.def.target, Target::UpscalerScale | Target::DisplaySync) {
                     super::ours_status(o.def.target)
                 } else {
                     String::new()

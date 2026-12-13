@@ -1,4 +1,8 @@
 export default {
+  "Display sync": "Sincronizzazione schermo",
+  "No tearing": "Senza tearing",
+  "VRR (FreeSync / G-SYNC)": "VRR (FreeSync / G-SYNC)",
+  "Enable FreeSync or G-SYNC on your monitor and in the driver first. VRR caps FPS below the refresh rate, including generated frames.": "Attiva prima FreeSync o G-SYNC sul monitor e nel driver. Il VRR limita gli FPS al di sotto della frequenza di aggiornamento, inclusi i fotogrammi generati.",
   "Aircraft Pitch Forward": "Picchiata",
   "Lower the nose. Bind both pitch directions to use forward/back for throttle.": "Abbassa il muso. Assegna entrambi i comandi di beccheggio per regolare la spinta con i tasti avanti e indietro.",
   "Aircraft Pitch Back": "Cabrata",
