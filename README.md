@@ -50,6 +50,8 @@ Choose **Settings → Graphics → Display sync** in the launcher or **F10 → P
 
 Enable FreeSync or G-SYNC on your monitor and in the driver for the window mode you use. Select **VRR (FreeSync / G-SYNC)**. VODKA uses [DXGI variable refresh](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/variable-refresh-rate-displays) and targets 3 FPS below the current desktop refresh rate, including generated frames. At 120 Hz with 2× generation, that gives up to 58.5 rendered FPS and 117 displayed FPS. A lower game cap still applies. Check the F10 status for the target and the monitor or driver indicator to confirm VRR is working.
 
+Open the full **F9** panel to compare modes in the same scene. **Sync** shows the presentation mode or fallback. **Present CPU** is the average time the CPU spent inside each DXGI Present call during the latest panel update. A long call can indicate a wait for the display or the GPU. Measuring input-to-display latency requires a separate test.
+
 DXGI requires permission to tear for VRR. If the driver or display has VRR disabled, or FPS leaves the monitor's VRR range, you may still see tearing. Reset **Display sync** to return to the default. VODKA falls back to that default if the DXGI flags are unavailable, the output is larger than the monitor or the refresh rate is unknown.
 
 For direct launches, `LARP_DISPLAY_SYNC=vrr`, `vsync` or `tearing` overrides the file. `LARP_VSYNC=1` still forces VSync and `LARP_NO_TEARING=1` blocks both VRR and tearing.
