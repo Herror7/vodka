@@ -34,7 +34,20 @@ const ARENA: u64 = 16 << 20;
 const ARENA_PIECE_MOST: u64 = 4 << 20;
 /// Maximum number of idle spare arenas retained per [`Staging`] after each sweep (#1403).
 const MAX_IDLE_ARENAS: usize = 4;
-const IDLE_MS: u64 = 5_000;
+/// Default idle retention window for spare upload arenas (60 s, avoiding
+/// churn during brief pauses; `LARP_STAGING_IDLE_MS` overrides).
+const IDLE_MS: u64 = 60_000;
+
+fn parse_idle_ms(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|ms| ms.clamp(1_000, 600_000))
+        .unwrap_or(IDLE_MS)
+}
+
+fn idle_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| parse_idle_ms(std::env::var("LARP_STAGING_IDLE_MS").ok().as_deref()))
+}
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
@@ -73,7 +86,7 @@ impl Usage {
     }
 
     fn expired(&mut self, finished: u64, now: u64) -> bool {
-        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= IDLE_MS
+        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= idle_ms()
     }
 }
 
@@ -278,8 +291,21 @@ mod tests {
         usage.waiting = 0;
         assert!(!usage.expired(11, 0));
         assert!(!usage.expired(12, 100));
-        assert!(!usage.expired(12, 100 + IDLE_MS - 1));
-        assert!(usage.expired(12, 100 + IDLE_MS));
+        let limit = idle_ms();
+        assert!(!usage.expired(12, 100 + limit - 1));
+        assert!(usage.expired(12, 100 + limit));
+    }
+
+    #[test]
+    fn parse_idle_ms_clamps_and_defaults() {
+        assert_eq!(parse_idle_ms(None), IDLE_MS);
+        assert_eq!(parse_idle_ms(Some("")), IDLE_MS);
+        assert_eq!(parse_idle_ms(Some("bogus")), IDLE_MS);
+        assert_eq!(parse_idle_ms(Some("0")), 1_000);
+        assert_eq!(parse_idle_ms(Some("500")), 1_000);
+        assert_eq!(parse_idle_ms(Some("5000")), 5_000);
+        assert_eq!(parse_idle_ms(Some(" 60000 ")), 60_000);
+        assert_eq!(parse_idle_ms(Some("9999999")), 600_000);
     }
 
     #[test]
