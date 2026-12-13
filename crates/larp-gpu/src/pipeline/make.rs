@@ -231,34 +231,71 @@ impl PreloadChecks {
 
     fn allows(&self, tier: u8, floor: u64, sample: impl Fn() -> Option<(u64, u64)>) -> bool {
         const SAMPLE_STRIDE: u64 = 32;
-        const STOPPED: u64 = u64::MAX;
+        const PAUSE_STRIDE: u64 = 64;
+        const PAUSED_BIT: u64 = 1 << 63;
+        const RESUME_BAND: u64 = 512 << 20;
         let group = if tier == TIER_DRAWN { &self.drawn } else { &self.unseen };
-        let mut admitted = group.load(Ordering::Relaxed);
-        while admitted != STOPPED {
-            if admitted.is_multiple_of(SAMPLE_STRIDE) {
+        let mut state = group.load(Ordering::Relaxed);
+        loop {
+            if state & PAUSED_BIT != 0 {
+                let skipped = state & !PAUSED_BIT;
+                if skipped != 0 && skipped.is_multiple_of(PAUSE_STRIDE) {
+                    let resume_floor = floor.saturating_add(RESUME_BAND);
+                    let headroom = sample();
+                    if headroom_allows_preload(headroom, resume_floor) {
+                        match group.compare_exchange(state, 1, Ordering::Relaxed, Ordering::Relaxed) {
+                            Ok(_) => {
+                                let (commit_mb, phys_mb) = headroom.map_or((0, 0), |(c, p)| (c >> 20, p >> 20));
+                                tracing::info!(
+                                    tier,
+                                    resume_floor_mb = resume_floor >> 20,
+                                    avail_commit_mb = commit_mb,
+                                    avail_phys_mb = phys_mb,
+                                    "pipelines: memory headroom recovered, resuming startup preload group"
+                                );
+                                return true;
+                            }
+                            Err(current) => {
+                                state = current;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                // Advance the paused skip counter without clearing PAUSED_BIT.
+                let next = PAUSED_BIT | skipped.saturating_add(1);
+                match group.compare_exchange(state, next, Ordering::Relaxed, Ordering::Relaxed) {
+                    Ok(_) => return false,
+                    Err(current) => {
+                        state = current;
+                        continue;
+                    }
+                }
+            }
+            if state.is_multiple_of(SAMPLE_STRIDE) {
                 let headroom = sample();
                 if !headroom_allows_preload(headroom, floor) {
-                    if group.swap(STOPPED, Ordering::Relaxed) != STOPPED {
+                    let prev = group.swap(PAUSED_BIT | 1, Ordering::Relaxed);
+                    if prev & PAUSED_BIT == 0 {
                         let (commit_mb, phys_mb) = headroom.map_or((0, 0), |(c, p)| (c >> 20, p >> 20));
                         tracing::info!(
                             tier,
                             floor_mb = floor >> 20,
                             avail_commit_mb = commit_mb,
                             avail_phys_mb = phys_mb,
-                            "pipelines: memory floor reached for this preload group, remaining pipelines will load on demand"
+                            "pipelines: memory floor reached for this preload group, pausing until headroom recovers"
                         );
                     }
                     return false;
                 }
             }
             // Workers can sample concurrently, but only one starts the
-            // interval. A late sample cannot reopen a stopped group.
-            match group.compare_exchange(admitted, admitted + 1, Ordering::Relaxed, Ordering::Relaxed) {
+            // interval. A late sample cannot reopen a paused group.
+            match group.compare_exchange(state, state + 1, Ordering::Relaxed, Ordering::Relaxed) {
                 Ok(_) => return true,
-                Err(current) => admitted = current,
+                Err(current) => state = current,
             }
         }
-        false
     }
 }
 
@@ -3049,5 +3086,26 @@ mod tests {
         assert!(!headroom_allows_preload(Some((3 * GIB, 8 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(!headroom_allows_preload(Some((8 * GIB, 3 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(headroom_allows_preload(None, PRELOAD_UNSEEN_FLOOR_BYTES));
+    }
+
+    #[test]
+    fn paused_preload_group_recovers_after_headroom_rises_above_resume_band() {
+        let checks = PreloadChecks::new();
+        let floor = PRELOAD_DRAWN_FLOOR_BYTES;
+        let resume = floor + (512 << 20);
+        // Dip below floor pauses the group.
+        assert!(!checks.allows(TIER_DRAWN, floor, || Some((4 * GIB, floor - 1))));
+        // Next 63 calls stay paused without sampling.
+        for _ in 1..64 {
+            assert!(!checks.allows(TIER_DRAWN, floor, || panic!("re-sampled during pause cooldown")));
+        }
+        // On the 64th call, headroom above floor but below resume band stays paused.
+        assert!(!checks.allows(TIER_DRAWN, floor, || Some((4 * GIB, resume - 1))));
+        for _ in 1..64 {
+            assert!(!checks.allows(TIER_DRAWN, floor, || panic!("re-sampled too early after stayed-paused")));
+        }
+        // Once headroom rises to the resume band, preloading resumes.
+        assert!(checks.allows(TIER_DRAWN, floor, || Some((resume, resume))));
+        assert!(checks.allows(TIER_DRAWN, floor, || panic!("should admit within resumed stride")));
     }
 }

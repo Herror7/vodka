@@ -2185,10 +2185,31 @@ const COMPACT_HEAPS: usize = 64;
 const SPARSE_MILLI: u64 = 500;
 /// Relocations refused in a look before it ends (no room in fuller heaps).
 const COMPACT_MOST_REFUSED: u32 = 4;
+/// Frames to wait after a productive compaction pass so GPU retirement can
+/// release the old textures and empty the draining heaps before re-scanning.
+const COMPACT_RETIRE_COOLDOWN_FRAMES: u64 = 4;
+/// Initial and maximum frame backoff after a fruitless or refused compaction pass.
+const COMPACT_BACKOFF_BASE_FRAMES: u64 = 30;
+const COMPACT_BACKOFF_MAX_FRAMES: u64 = 300;
+
+/// Next frame allowed to run [`check_compaction`], and consecutive fruitless/refused passes.
+static NEXT_COMPACT_FRAME: AtomicU64 = AtomicU64::new(0);
+static COMPACT_BACKOFF_STREAK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Since the start: textures moved and their bytes, kept ones dropped from
 /// sparse heaps, moves refused.
 static COMPACTED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Computes the cooldown in frames and updated backoff streak for a compaction pass.
+fn compaction_cooldown(moved: usize, dropped: u64, refused: u32, streak: u32) -> (u64, u32) {
+    if refused == 0 && (moved > 0 || dropped > 0) {
+        (COMPACT_RETIRE_COOLDOWN_FRAMES, 0)
+    } else {
+        let shift = streak.min(4);
+        let delay = (COMPACT_BACKOFF_BASE_FRAMES << shift).min(COMPACT_BACKOFF_MAX_FRAMES);
+        (delay, streak.saturating_add(1).min(4))
+    }
+}
 
 /// Whether the compaction runs ([`compact`]): on, unless
 /// `LARP_COMPACT_TEXTURES=0`.
@@ -2232,15 +2253,23 @@ fn check_compaction() {
         std::env::var("LARP_COMPACT_TEXTURES")
             .is_ok_and(|v| v.trim().eq_ignore_ascii_case("always"))
     });
+    let frame = crate::frame::current();
+    if frame < NEXT_COMPACT_FRAME.load(Relaxed) {
+        return;
+    }
     let figures = crate::cardmem::figures().map(|f| (f.used, f.target()));
     let Some(card_over) = compaction_pressure(figures, always) else { return };
-    let Some([_, pooled, all, taken_all]) = crate::texheap::block_usage() else { return };
-    let taken = taken_all.saturating_sub(all.saturating_sub(pooled));
+    let Some([pooled, taken]) = crate::texheap::compactable_usage() else { return };
     if !crate::texheap::compaction_wanted(pooled, taken, crate::texheap::block(), card_over) {
+        COMPACT_BACKOFF_STREAK.store(0, Relaxed);
         return;
     }
     let Some((sparse, free)) = crate::texheap::sparse(SPARSE_MILLI, COMPACT_HEAPS) else { return };
     if sparse.is_empty() || free == 0 {
+        let streak = COMPACT_BACKOFF_STREAK.load(Relaxed);
+        let (delay, next_streak) = compaction_cooldown(0, 0, 0, streak);
+        COMPACT_BACKOFF_STREAK.store(next_streak, Relaxed);
+        NEXT_COMPACT_FRAME.store(frame.saturating_add(delay), Relaxed);
         return;
     }
     // Under pressure we can retry on the next frame if a worker is
@@ -2248,7 +2277,11 @@ fn check_compaction() {
     if let Ok(mut guard) = MIPS.try_lock()
         && let Some(m) = guard.as_mut()
     {
-        compact(m, &sparse);
+        let (moved, dropped, refused) = compact(m, &sparse);
+        let streak = COMPACT_BACKOFF_STREAK.load(Relaxed);
+        let (delay, next_streak) = compaction_cooldown(moved, dropped, refused, streak);
+        COMPACT_BACKOFF_STREAK.store(next_streak, Relaxed);
+        NEXT_COMPACT_FRAME.store(frame.saturating_add(delay), Relaxed);
     }
 }
 
@@ -2260,8 +2293,8 @@ fn compaction_pressure(figures: Option<(u64, u64)>, always: bool) -> Option<bool
     }
 }
 
-fn compact(m: &mut Mips, sparse: &[u64]) {
-    let Some(host) = crate::host::host() else { return };
+fn compact(m: &mut Mips, sparse: &[u64]) -> (usize, u64, u32) {
+    let Some(host) = crate::host::host() else { return (0, 0, 0) };
     let rank = |heap: u64| sparse.iter().position(|&h| h == heap);
     // Kept textures there go first: nothing shows them.
     let frame = crate::frame::current();
@@ -2342,6 +2375,7 @@ fn compact(m: &mut Mips, sparse: &[u64]) {
     }
     COMPACTED[0].fetch_add(moved as u64, Relaxed);
     COMPACTED[1].fetch_add(bytes, Relaxed);
+    (moved, dropped, refused)
 }
 
 /// The compaction since the start (the budget's line, `crate::cardmem`):
@@ -3626,7 +3660,35 @@ mod row_tests {
 
 #[cfg(test)]
 mod kept_limit_tests {
-    use super::{compaction_pressure, kept_limit};
+    use super::{
+        COMPACT_BACKOFF_BASE_FRAMES, COMPACT_BACKOFF_MAX_FRAMES, COMPACT_RETIRE_COOLDOWN_FRAMES,
+        compaction_cooldown, compaction_pressure, kept_limit,
+    };
+
+    #[test]
+    fn compaction_cooldown_backs_off_on_refusals_and_resets_on_progress() {
+        // Productive pass with no refusals waits for GPU retirement and resets streak.
+        assert_eq!(compaction_cooldown(4, 0, 0, 3), (COMPACT_RETIRE_COOLDOWN_FRAMES, 0));
+        assert_eq!(compaction_cooldown(0, 2, 0, 2), (COMPACT_RETIRE_COOLDOWN_FRAMES, 0));
+
+        // Consecutive refused or fruitless passes back off exponentially up to the max cap.
+        let mut streak = 0;
+        let expected = [
+            COMPACT_BACKOFF_BASE_FRAMES,
+            COMPACT_BACKOFF_BASE_FRAMES * 2,
+            COMPACT_BACKOFF_BASE_FRAMES * 4,
+            COMPACT_BACKOFF_BASE_FRAMES * 8,
+            COMPACT_BACKOFF_MAX_FRAMES,
+            COMPACT_BACKOFF_MAX_FRAMES,
+        ];
+        for want in expected {
+            let (delay, next) = compaction_cooldown(0, 0, 4, streak);
+            assert_eq!(delay, want);
+            streak = next;
+        }
+        // Even if some textures moved, hitting refusals backs off rather than hammering every frame.
+        assert_eq!(compaction_cooldown(2, 0, 1, 0), (COMPACT_BACKOFF_BASE_FRAMES, 1));
+    }
 
     #[test]
     fn heap_scans_require_pressure_or_an_explicit_override() {
