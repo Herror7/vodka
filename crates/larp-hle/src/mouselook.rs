@@ -386,6 +386,12 @@ impl TickLock {
     }
 }
 
+/// Frame Warp's draw ahead for the camera the title is about to draw with
+/// (`apps/larp` `hooks.rs` `shared_camera`).
+pub fn draw_ahead(camera: &mut [[f32; 4]; 4], origin: [f64; 3]) {
+    larp_gpu::framewarp::draw_ahead(camera, origin);
+}
+
 /// The counts for one run of the look on `block`.
 fn take_delta(block: usize, engine_ms: u32, scale: [f32; 2]) -> (i32, i32) {
     let now = now_us();

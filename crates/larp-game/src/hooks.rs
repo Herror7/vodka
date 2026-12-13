@@ -1258,6 +1258,8 @@ pub struct Hooks {
     /// upscaler/FG ghosting and character breakup. NOPed so fast turns keep
     /// accurate motion vectors.
     pub turn_limit: Option<Load>,
+    /// The title's shared camera, for Frame Warp's draw ahead (`larp_gpu::framewarp::draw_ahead`).
+    pub shared_camera: Option<SharedCamera>,
     pub weather: Option<Weather>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
@@ -2003,6 +2005,11 @@ const HOOKS: &[Hooks] = &[Hooks {
     }),
     // ja +326h becomes nops (fast mouse turns keep full motion vectors).
     turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
+    shared_camera: Some(SharedCamera {
+        // push rsi, push rdi, sub rsp, 0F8h.
+        store: Function { rva: 0xF5_1CB0, entry: &[0x56, 0x57, 0x48, 0x81, 0xEC, 0xF8, 0, 0, 0], rip_relative: &[] },
+        sector: 0x615_9C90,
+    }),
     weather: Some(Weather {
         // `mov r8b, 1` -> `mov r8b, bl` inside SET_WEATHER_TYPE (honors bPersist=0 on overtime transitions).
         overtime_persist_patch: Load {
@@ -2191,6 +2198,24 @@ pub struct FirstPerson {
     /// that holds the view mode, a u32 at `view_mode_at` in it.
     pub view_state: usize,
     pub view_mode_at: usize,
+}
+
+/// The title's shared camera: one frame (0xB0 bytes, at title+0xA02CF40 in 1.0.2.1) that the
+/// camera thread stores once an update and that some fifty functions read, among them the
+/// hand-over to the game viewport (title+0xA81940 copies it, then title+0x4A247E0 and the
+/// function the turn limit is in, title+0x874E80, give it to the viewport and its records).
+/// A frame begins with sixteen floats: the rows right, forward, up and position. The
+/// position's fourth float holds two 16-bit sector numbers (x in the low word, y in the high
+/// one); the position in the world is the row's plus the sector numbers times `sector`.
+/// Turning only what the viewport is handed (title+0x874E80) leaves the hair drawn from
+/// another camera than the rest (seen 2026-12-13).
+#[derive(Debug, Clone, Copy)]
+pub struct SharedCamera {
+    /// `(frame)`, its one caller at title+0xC6CB20: copies the frame into the shared one and
+    /// derives what the title caches of it. It reads the frame and does not write it.
+    pub store: Function,
+    /// Offset in the image of the two floats (x, y) a sector number is multiplied by.
+    pub sector: usize,
 }
 
 /// Dynamic weather progression and seasonal schedule fixes (`apps/larp`

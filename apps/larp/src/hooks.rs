@@ -2472,6 +2472,61 @@ pub fn turn_limit(blake3_hex: &str, base: usize) {
     }
 }
 
+/// The title's store of its shared camera, as it was, and where the image has the two floats a
+/// sector number is multiplied by.
+static SHARED_CAMERA: AtomicUsize = AtomicUsize::new(0);
+static SHARED_CAMERA_SECTOR: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of the store: the frame's matrix is turned ahead for the length of the call (Frame
+/// Warp's draw ahead, `LARP_FRAME_WARP_AHEAD`), then put back, so that everything that draws
+/// reads the turned camera and the camera's own state is not changed.
+extern "system" fn shared_camera(frame: *mut [[f32; 4]; 4]) {
+    // SAFETY: what the detour stored before this could be reached: the function as it was.
+    let original: extern "system" fn(*mut [[f32; 4]; 4]) = unsafe { std::mem::transmute(SHARED_CAMERA.load(Ordering::Acquire)) };
+    if frame.is_null() {
+        return original(frame);
+    }
+    // SAFETY: the frame the title stores begins with its matrix, sixteen floats, which the
+    // function reads and does not write; this thread holds it for the call. The two floats
+    // are constants of the title's mapped image.
+    let (own, sector) = unsafe { (frame.read_unaligned(), (SHARED_CAMERA_SECTOR.load(Ordering::Acquire) as *const [f32; 2]).read_unaligned()) };
+    let numbers = own[3][3].to_bits();
+    let origin = [
+        f64::from(numbers as u16 as i16) * f64::from(sector[0]),
+        f64::from((numbers >> 16) as u16 as i16) * f64::from(sector[1]),
+        0.0,
+    ];
+    let mut ahead = own;
+    larp_hle::mouselook::draw_ahead(&mut ahead, origin);
+    if ahead == own {
+        return original(frame);
+    }
+    // SAFETY: as above; the title's own matrix is back before anything else runs on this thread.
+    unsafe {
+        frame.write_unaligned(ahead);
+        original(frame);
+        frame.write_unaligned(own);
+    }
+}
+
+/// Places Frame Warp's draw ahead at the title's store of its shared camera, in the build we
+/// have it for. It turns nothing unless `LARP_FRAME_WARP_AHEAD` is above 0 and Frame Warp is
+/// on. Call before the title runs.
+pub fn frame_warp_ahead(blake3_hex: &str, base: usize) {
+    let Some(c) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.shared_camera) else {
+        tracing::warn!("hook: none for this build (shared camera): Frame Warp's draw ahead does nothing");
+        return;
+    };
+    SHARED_CAMERA_SECTOR.store(base + c.sector, Ordering::Release);
+    let f = &c.store;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+    // code runs yet; the replacement has the function's one argument and returns as it does.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, shared_camera as *const () as usize, &SHARED_CAMERA) } {
+        Ok(()) => tracing::info!("hook: the shared camera's store at title+{:#x} (Frame Warp draw ahead)", f.rva),
+        Err(e) => tracing::warn!("hook: the shared camera's store at title+{:#x} not placed: {e}; Frame Warp's draw ahead does nothing", f.rva),
+    }
+}
+
 /// Mip streaming's decisions as they were, for the diagnostics counts
 /// (`larp_gpu::texevents::mips`): add entry, eligible, lower caps,
 /// records' expiry, handle release, record init, owner band (the swap-in's

@@ -79,6 +79,20 @@ static ORBIT_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
 /// bottom of the screen has no picture. The up and down turn of a newer view of the title's own
 /// is not what this scales.
 static PITCH_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
+/// Draw ahead (`LARP_FRAME_WARP_AHEAD`, 0 to 2; 0.7 unless set, 0 is off): the title draws each frame
+/// with its camera already turned by this part of the turn foretold for the time until the
+/// frame's warp, so the warp has less to make up and uncovers a narrower strip. It is the
+/// title's shared camera that is turned, the one everything that draws reads; the camera's own
+/// state, which the next frame's camera comes from, is not ([`draw_ahead`]).
+static AHEAD_BITS: AtomicU32 = AtomicU32::new(0.7f32.to_bits());
+/// The most a frame is drawn ahead by, in warp limits (`LARP_FRAME_WARP_AHEAD_REACH`, 0 to 4;
+/// 1 unless set). Up to 1 the warp can always take the whole of it back when the input stops
+/// between the camera's turn and the warp, so the picture never runs past the input; above 1
+/// it can run past by the rest for a frame.
+static AHEAD_REACH_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+/// How much of the inferred orbit a frame drawn ahead follows (`LARP_FRAME_WARP_AHEAD_ORBIT`,
+/// 0 to 1; 1 unless set). Unlike the warp's, this is a drawn picture: nothing is uncovered.
+static AHEAD_ORBIT_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
 
 /// Lock states:
 /// - `BLOCK_LOCKED`: set by `mouselook` when `LookInputBlock` locks camera look (cutscenes/minigames).
@@ -145,10 +159,31 @@ pub fn init_from_env() {
             PITCH_BITS.store(part.to_bits(), Ordering::Relaxed);
             tracing::info!(part, "frame warp: the part of the stick's foretold up and down turn the warp makes (LARP_FRAME_WARP_PITCH)");
         }
+        if let Ok(v) = std::env::var("LARP_FRAME_WARP_AHEAD")
+            && let Ok(part) = v.trim().parse::<f32>()
+            && part.is_finite()
+        {
+            AHEAD_BITS.store(part.clamp(0.0, 2.0).to_bits(), Ordering::Relaxed);
+        }
+        if let Ok(v) = std::env::var("LARP_FRAME_WARP_AHEAD_ORBIT")
+            && let Ok(part) = v.trim().parse::<f32>()
+            && part.is_finite()
+        {
+            AHEAD_ORBIT_BITS.store(part.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        }
+        if let Ok(v) = std::env::var("LARP_FRAME_WARP_AHEAD_REACH")
+            && let Ok(reach) = v.trim().parse::<f32>()
+            && reach.is_finite()
+        {
+            AHEAD_REACH_BITS.store(reach.clamp(0.0, 4.0).to_bits(), Ordering::Relaxed);
+        }
         tracing::info!(
             with_fg = WITH_FG.load(Ordering::Relaxed),
             orbit = f32::from_bits(ORBIT_BITS.load(Ordering::Relaxed)),
             pitch = f32::from_bits(PITCH_BITS.load(Ordering::Relaxed)),
+            ahead = f32::from_bits(AHEAD_BITS.load(Ordering::Relaxed)),
+            ahead_orbit = f32::from_bits(AHEAD_ORBIT_BITS.load(Ordering::Relaxed)),
+            ahead_reach = f32::from_bits(AHEAD_REACH_BITS.load(Ordering::Relaxed)),
             "frame warp: settings in use"
         );
     });
@@ -526,6 +561,43 @@ struct PoseTracker {
     /// Previous real rendered camera & its consumed input snapshot.
     prev_view: Option<View>,
     prev_consumed: Option<ConsumedInput>,
+    /// The cameras handed to the title's renderer turned ahead, the newest last.
+    ahead: VecDeque<Ahead>,
+    /// Seconds from a camera's hand-over to the warp of its frame, smoothed.
+    ahead_lead: f64,
+    /// The most the warp may turn a frame now (radians), as [`PoseTracker::predict`] last had it:
+    /// what a frame is drawn ahead by is held to a multiple of it (`AHEAD_REACH_BITS`).
+    limit: f64,
+    /// The last turn drawn ahead: each one eases from it, so that a rough reading of the
+    /// input's speed does not shake the picture. With it, when it was made and the title's own
+    /// forward axis then.
+    ahead_turn: [f64; 2],
+    ahead_last: Option<(u64, [f64; 3])>,
+    /// With draw ahead on: how far the picture shown leads the title's own camera (what the
+    /// frame was drawn ahead by plus the warp's turn), which is what is kept even; and the time
+    /// from a frame's input to its warp, smoothed (seconds, 0 before the first).
+    lead: [f64; 2],
+    span: f64,
+    /// Frames whose camera was found among `ahead`, found by its turn alone, and not found,
+    /// since the last trace line; and how far the nearest was at the last miss (its back axis,
+    /// its position in metres).
+    ahead_found: [u32; 3],
+    ahead_nearest: [f64; 2],
+}
+
+/// A camera drawn ahead: what the title's renderer was given, and what the title's own was.
+#[derive(Clone, Copy)]
+struct Ahead {
+    ts_ns: u64,
+    /// As drawn: the back axis and the position in the world, by which the frame's view is found.
+    back: [f32; 3],
+    at: [f64; 3],
+    /// The title's own camera: its axes right, up and back, and how far the drawn one's
+    /// position is from its.
+    own: [[f64; 3]; 3],
+    shift: [f64; 3],
+    /// The turn it was drawn ahead by (radians, right and up).
+    turn: [f64; 2],
 }
 
 impl PoseTracker {
@@ -547,7 +619,110 @@ impl PoseTracker {
             stick_pitch: AxisCalibrator::new(0.004, 1.0, 0.25),
             prev_view: None,
             prev_consumed: None,
+            ahead: VecDeque::with_capacity(AHEAD_KEPT),
+            ahead_lead: 0.03,
+            limit: 0.0,
+            ahead_turn: [0.0; 2],
+            ahead_last: None,
+            lead: [0.0; 2],
+            span: 0.0,
+            ahead_found: [0; 3],
+            ahead_nearest: [0.0; 2],
         }
+    }
+
+    /// The turn a second (radians, right and up) the title's camera is making from the mouse
+    /// or the stick as they are now, by what the calibrators know. Zero while they know nothing.
+    fn turn_rate(&self, now: u64) -> [f64; 2] {
+        // The mouse: its counts over its last reports.
+        let recent: Vec<&MouseSample> = self.mouse_history.iter().rev()
+            .take_while(|s| now.saturating_sub(s.ts_ns) < 40_000_000).collect();
+        if let (Some(last), Some(first)) = (recent.first(), recent.last())
+            && now.saturating_sub(last.ts_ns) < 12_000_000
+            && last.ts_ns.saturating_sub(first.ts_ns) >= 8_000_000
+        {
+            let seconds = (last.ts_ns - first.ts_ns) as f64 * 1e-9;
+            let counts = [(last.x - first.x) as f64, (last.y - first.y) as f64];
+            if counts != [0.0; 2] {
+                return [self.mouse_yaw.weighted_scale() * counts[0] / seconds,
+                        self.mouse_pitch.weighted_scale() * counts[1] / seconds];
+            }
+        }
+        if self.stick_last_ts_ns == 0 || now.saturating_sub(self.stick_last_ts_ns) >= 50_000_000 {
+            return [0.0; 2];
+        }
+        let (sx, sy) = stick_curve(self.stick_rx, self.stick_ry);
+        let pitch = f32::from_bits(PITCH_BITS.load(Ordering::Relaxed)) as f64;
+        [self.stick_yaw.weighted_scale() * sx, self.stick_pitch.weighted_scale() * sy * pitch]
+    }
+
+    /// The title's own camera for a frame's view, and the turn the frame was drawn ahead by:
+    /// the view itself and no turn if it was not. `now` (the warp's time) also measures the
+    /// time from the camera's turn to the warp.
+    fn own_view(&mut self, view: &View, now: Option<u64>) -> (View, [f64; 2]) {
+        if self.ahead.is_empty() {
+            return (*view, [0.0; 2]);
+        }
+        let back: [f32; 3] = std::array::from_fn(|i| view.to_world[2][i] as f32);
+        let at = axis(view, 3);
+        // By its turn and its place; failing that by its turn alone, if that is exact (the
+        // newest such).
+        let (mut exact, mut loose): (Option<(f64, Ahead)>, Option<(f64, Ahead)>) = (None, None);
+        // How many are as near as the nearest: a camera at rest is found among several.
+        let mut alike = 0u32;
+        let mut nearest = [f64::MAX; 2];
+        for a in self.ahead.iter().rev() {
+            let turned = (0..3).map(|i| f64::from(a.back[i] - back[i]).powi(2)).sum::<f64>().sqrt();
+            let moved = (0..3).map(|i| (a.at[i] - at[i]).powi(2)).sum::<f64>().sqrt();
+            if turned < nearest[0] || (turned == nearest[0] && moved < nearest[1]) {
+                nearest = [turned, moved];
+            }
+            if turned < 2e-3 && moved < 0.02 {
+                match exact {
+                    Some((least, _)) if turned + moved > least + 1e-7 => {}
+                    Some((least, _)) if turned + moved >= least - 1e-7 => alike += 1,
+                    _ => {
+                        exact = Some((turned + moved, *a));
+                        alike = 1;
+                    }
+                }
+            }
+            if turned < 1e-6 && loose.is_none_or(|(least, _)| turned < least) {
+                loose = Some((turned, *a));
+            }
+        }
+        let Some((_, a)) = exact.or(loose) else {
+            if now.is_some() {
+                self.ahead_found[2] += 1;
+                self.ahead_nearest = nearest;
+            }
+            return (*view, [0.0; 2]);
+        };
+        if let Some(now) = now {
+            self.ahead_found[usize::from(exact.is_none())] += 1;
+            if exact.is_some() && alike == 1 {
+                let lead = (now.saturating_sub(a.ts_ns) as f64 * 1e-9).clamp(0.004, 0.12);
+                self.ahead_lead += (lead - self.ahead_lead) * 0.08;
+            }
+        }
+        let [right, up, back] = a.own;
+        let at: [f64; 3] = std::array::from_fn(|i| at[i] - a.shift[i]);
+        let own = View {
+            to_world: [
+                [right[0], right[1], right[2], 0.0],
+                [up[0], up[1], up[2], 0.0],
+                [back[0], back[1], back[2], 0.0],
+                [at[0], at[1], at[2], 1.0],
+            ],
+            from_world: [
+                [right[0], up[0], back[0], 0.0],
+                [right[1], up[1], back[1], 0.0],
+                [right[2], up[2], back[2], 0.0],
+                [-dot3(at, right), -dot3(at, up), -dot3(at, back), 1.0],
+            ],
+            ..*view
+        };
+        (own, a.turn)
     }
 
     fn consume_mouse(&mut self, ts: u64) {
@@ -599,7 +774,9 @@ impl PoseTracker {
         (nx, ny)
     }
 
-    fn predict(&mut self, view: &View, c: ConsumedInput, now: u64, delay: u64, reset: bool) -> Prediction {
+    /// `view` is the title's own camera of the frame; `ahead` the turn the frame was drawn
+    /// ahead of it by, which the warp no longer has to make.
+    fn predict(&mut self, view: &View, c: ConsumedInput, now: u64, delay: u64, reset: bool, ahead: [f64; 2]) -> Prediction {
         let prev = self.prev_view.zip(self.prev_consumed);
         self.prev_view = Some(*view);
         self.prev_consumed = Some(c);
@@ -612,6 +789,7 @@ impl PoseTracker {
         {
             self.orbit = Orbit::default();
             self.correction = [0.0; 2];
+            self.lead = [0.0; 2];
             for a in [&mut self.mouse_yaw, &mut self.mouse_pitch, &mut self.stick_yaw, &mut self.stick_pitch] {
                 a.reset();
             }
@@ -681,16 +859,60 @@ impl PoseTracker {
         let zoom = (view.fov as f64 / 0.95).clamp(0.45, 1.0);
         let limit = (f32::from_bits(MAX_DEG_BITS.load(Ordering::Relaxed)) as f64).to_radians()
             * profile * self.budget * zoom;
-        let goal = radial_clamp(raw, limit);
-        for i in 0..2 {
-            let old = self.correction[i];
-            let weight = if old * goal[i] < 0.0 || goal[i] == 0.0 { alpha.max(0.88) } else { alpha };
-            self.correction[i] += (goal[i] - old) * weight;
+        let ahead_on = f32::from_bits(AHEAD_BITS.load(Ordering::Relaxed)) > 0.0;
+        if ahead_on {
+            // The warp runs a few milliseconds sooner or later after the frame's input from one
+            // frame to the next, while frames are shown at an even pace: the turn foretold is
+            // that of an even time.
+            let consumed = if use_mouse { c.mouse_ts } else { c.stick_ts };
+            let span = now.saturating_sub(consumed) as f64 * 1e-9;
+            if consumed > 0 && span > 0.002 && span < 0.1 {
+                self.span = if self.span == 0.0 { span } else { self.span + (span - self.span) * 0.08 };
+                let even = (self.span / span).clamp(0.6, 1.6);
+                raw = raw.map(|r| r * even);
+            }
+        }
+        let goal = radial_clamp([raw[0] - ahead[0], raw[1] - ahead[1]], limit);
+        self.limit = limit;
+        if ahead_on {
+            // What is kept even is the whole lead of the picture over the title's own camera:
+            // it grows gently, and it is taken back no faster than the camera itself still
+            // moves its way, so the picture never steps backwards.
+            let gentle = 1.0 - (-seconds / 0.05).exp();
+            for i in 0..2 {
+                let old = self.lead[i];
+                // A lead the other way is first taken back, then grown from nothing.
+                let want = if old * (ahead[i] + goal[i]) < 0.0 { 0.0 } else { ahead[i] + goal[i] };
+                let quick = want == 0.0 || want.abs() < 0.5 * old.abs();
+                let mut step = (want - old) * if quick { alpha.max(0.88) } else { gentle };
+                if step * old < 0.0 {
+                    let most = take_back(old, observed[i]);
+                    step = step.clamp(-most, most);
+                }
+                let mut lead = old + step;
+                // While the lead grows the warp does not turn the frame back: the lead is at
+                // least what the frame was drawn ahead by, up to what is wanted.
+                if want.abs() > old.abs() && want * old >= 0.0 {
+                    let way = want.signum();
+                    let drawn = (ahead[i] * way).min(want.abs());
+                    if lead * way < drawn {
+                        lead = drawn * way;
+                    }
+                }
+                self.correction[i] = lead - ahead[i];
+            }
+        } else {
+            for i in 0..2 {
+                let old = self.correction[i];
+                let weight = if old * goal[i] < 0.0 || goal[i] == 0.0 { alpha.max(0.88) } else { alpha };
+                self.correction[i] += (goal[i] - old) * weight;
+            }
         }
         let mag = self.correction[0].hypot(self.correction[1]);
         if mag > limit {
             self.correction = self.correction.map(|x| x * limit / mag);
         }
+        self.lead = [ahead[0] + self.correction[0], ahead[1] + self.correction[1]];
         let trusted = newer.is_some() || [&self.mouse_yaw, &self.mouse_pitch, &self.stick_yaw, &self.stick_pitch]
             .iter().any(|a| a.weighted_scale() != 0.0);
         Prediction { turn: self.correction, radius: self.orbit.effective(), trusted,
@@ -707,7 +929,128 @@ impl ConsumedInput {
 
 pub(crate) fn publish_view(view: Option<View>, c: ConsumedInput) {
     let mut tracker = POSE.lock().unwrap_or_else(|e| e.into_inner());
-    tracker.latest = view.map(|v| (v, c));
+    let latest = view.map(|v| (tracker.own_view(&v, None).0, c));
+    tracker.latest = latest;
+}
+
+/// How many cameras drawn ahead are kept for their frames to be found by.
+const AHEAD_KEPT: usize = 32;
+
+/// Draw ahead: turns the camera the title is about to draw with (the rows right, forward, up and
+/// position, as the title has them) by the turn foretold for the time until the frame's warp.
+/// `origin` is what the title adds to the row's position for the one in the world. Called on the
+/// title's camera thread.
+pub fn draw_ahead(camera: &mut [[f32; 4]; 4], origin: [f64; 3]) {
+    let part = f32::from_bits(AHEAD_BITS.load(Ordering::Relaxed)) as f64;
+    if !active() || part <= 0.0 || look_locked() {
+        return;
+    }
+    let row = |i: usize| -> [f64; 3] { std::array::from_fn(|c| f64::from(camera[i][c])) };
+    let (right0, fwd0, up0, at0) = (row(0), row(1), row(2), row(3));
+    if ![right0, fwd0, up0, at0, origin].iter().flatten().all(|v| v.is_finite()) {
+        return;
+    }
+    let vehicle = VEHICLE.load(Ordering::Relaxed);
+    let now = now_ns();
+    let mut tracker = POSE.lock().unwrap_or_else(|e| e.into_inner());
+    let rate = tracker.turn_rate(now);
+    let mut turn = rate.map(|r| r * tracker.ahead_lead * part);
+    // No further than the warp can take back (see `AHEAD_REACH_BITS`).
+    let most = (tracker.limit * f32::from_bits(AHEAD_REACH_BITS.load(Ordering::Relaxed)) as f64).min(0.06);
+    let size = turn[0].hypot(turn[1]);
+    if !size.is_finite() {
+        return;
+    }
+    if size > most {
+        turn = turn.map(|t| if most > 0.0 { t * most / size } else { 0.0 });
+    }
+    // Eased as it grows; taken back no faster than the camera itself still moves its way (as
+    // the whole lead is in `predict`).
+    let (last, moved) = match tracker.ahead_last {
+        Some((ts, fwd)) if now.saturating_sub(ts) < 120_000_000 => {
+            let elevation = |f: [f64; 3]| f[2].atan2(f[0].hypot(f[1]));
+            let yaw = (fwd[1] * fwd0[0] - fwd[0] * fwd0[1]).atan2(fwd[0] * fwd0[0] + fwd[1] * fwd0[1]);
+            (tracker.ahead_turn, [yaw, elevation(fwd0) - elevation(fwd)])
+        }
+        _ => ([0.0; 2], [0.0; 2]),
+    };
+    for i in 0..2 {
+        let target = if turn[i] * last[i] < 0.0 { 0.0 } else { turn[i] };
+        let mut step = target - last[i];
+        if step * last[i] < 0.0 {
+            let most = take_back(last[i], moved[i]);
+            step = step.clamp(-most, most);
+        } else {
+            step *= 0.5;
+        }
+        turn[i] = last[i] + step;
+    }
+    let mut size = turn[0].hypot(turn[1]);
+    if size < 1e-5 {
+        turn = [0.0; 2];
+        size = 0.0;
+    }
+    tracker.ahead_turn = turn;
+    tracker.ahead_last = Some((now, fwd0));
+    let own = [right0, up0, fwd0.map(|v| -v)];
+    let mut shift = [0.0; 3];
+    if size >= 1e-5 {
+        // As orbit_view turns: around the world's up, then around the camera's right.
+        let w_up = [0.0, 0.0, 1.0];
+        let right1 = norm3(rotate_axis(right0, w_up, -turn[0]));
+        let fwd1 = norm3(rotate_axis(fwd0, w_up, -turn[0]));
+        let cur_pitch = dot3(fwd1, w_up).clamp(-1.0, 1.0).asin();
+        let bound = 1.48_f64.max(cur_pitch.abs());
+        let dp = (cur_pitch + turn[1]).clamp(-bound, bound) - cur_pitch;
+        let fwd2 = norm3(rotate_axis(fwd1, right1, dp));
+        let up2 = norm3(cross3(right1, fwd2));
+        let right2 = norm3(cross3(fwd2, up2));
+        // The pivot stays where it is: position = pivot + radius * back.
+        let radius = if FIRST_PERSON.load(Ordering::Relaxed) || vehicle {
+            0.0
+        } else {
+            tracker.orbit.effective() * f32::from_bits(AHEAD_ORBIT_BITS.load(Ordering::Relaxed)) as f64
+        };
+        let moved: [f64; 3] = std::array::from_fn(|i| radius * (fwd0[i] - fwd2[i]));
+        let gain = 0.3 / dot3(moved, moved).sqrt().max(0.3);
+        for (i, v) in [right2, fwd2, up2].iter().enumerate() {
+            for c in 0..3 {
+                camera[i][c] = v[c] as f32;
+            }
+        }
+        for c in 0..3 {
+            // What the title's own position becomes, as the float it is kept in.
+            camera[3][c] = (at0[c] + gain * moved[c]) as f32;
+            shift[c] = f64::from(camera[3][c]) - at0[c];
+        }
+    } else {
+        turn = [0.0; 2];
+    }
+    if tracker.ahead.len() >= AHEAD_KEPT {
+        tracker.ahead.pop_front();
+    }
+    tracker.ahead.push_back(Ahead {
+        ts_ns: now,
+        back: std::array::from_fn(|i| -camera[1][i]),
+        at: std::array::from_fn(|i| f64::from(camera[3][i]) + origin[i]),
+        own,
+        shift,
+        turn,
+    });
+}
+
+/// The most of a lead `old` (radians) that is taken back in a frame in which the title's own
+/// camera turned by `moved`: a part of the camera's own step, so that the picture's speed
+/// changes little from one frame to the next and it does not step backwards while the camera
+/// still moves; a slow creep when the camera is at rest.
+fn take_back(old: f64, moved: f64) -> f64 {
+    let creep = (0.15 * old.abs()).max(0.0005);
+    let with = moved.abs();
+    if moved * old < 0.0 {
+        // The camera already turns the other way.
+        return (0.5 * with).max(creep);
+    }
+    (0.1 * with).max((0.35 * old.abs()).min(with)).max(creep)
 }
 
 #[derive(Default)]
@@ -1487,7 +1830,14 @@ pub(crate) fn record_warp(
         let mut tracker = POSE.lock().unwrap_or_else(|e| e.into_inner());
         let reset = inputs.reset || look_locked() || c.generation != GENERATION.load(Ordering::Acquire)
             || c.first != FIRST_PERSON.load(Ordering::Relaxed) || c.vehicle != VEHICLE.load(Ordering::Relaxed);
-        tracker.predict(&inputs.view, c, now, delay_ns, reset)
+        let (own, ahead) = tracker.own_view(&inputs.view, Some(now));
+        let pred = tracker.predict(&own, c, now, delay_ns, reset, ahead);
+        if TRACE.load(Ordering::Relaxed) && f32::from_bits(AHEAD_BITS.load(Ordering::Relaxed)) > 0.0 {
+            let [found, by_turn, missed] = std::mem::take(&mut tracker.ahead_found);
+            tracing::info!(frame_ns = c.frame_ns, ahead = ?ahead, lead_ms = tracker.ahead_lead * 1e3, found, by_turn, missed,
+                nearest = ?tracker.ahead_nearest, "frame warp: drawn ahead (radians)");
+        }
+        pred
     };
     TRUSTED_NOW.store(pred.trusted, Ordering::Relaxed);
     let [dyaw, dpitch] = pred.turn;
@@ -2455,15 +2805,15 @@ mod tests {
         let v = test_view([0.0; 3], 0.0, 0.0);
         let c = ConsumedInput { first: true, frame_ns: 10_000_000, mouse_ts: 9_000_000,
             scale: [0.001, -0.001], ..Default::default() };
-        tracker.predict(&v, c, c.frame_ns, 0, false);
+        tracker.predict(&v, c, c.frame_ns, 0, false, [0.0; 2]);
         let c2 = ConsumedInput { frame_ns: 30_000_000, mouse_ts: 29_000_000, mouse_x: 10, ..c };
         let c3 = ConsumedInput { frame_ns: 50_000_000, mouse_ts: 49_000_000, mouse_x: 20, ..c };
         tracker.latest = Some((build_target_view(&v, 0.02, 0.0), c3));
         tracker.push_mouse(48_000_000, 20, 0);
-        let pred = tracker.predict(&build_target_view(&v, 0.01, 0.0), c2, 51_000_000, 0, false);
+        let pred = tracker.predict(&build_target_view(&v, 0.01, 0.0), c2, 51_000_000, 0, false, [0.0; 2]);
         assert!(pred.newer && (pred.raw[0] - 0.01).abs() < 1e-8);
         assert!(pred.turn[0] > 0.0 && pred.radius == 0.0);
-        assert_eq!(tracker.predict(&v, c3, 52_000_000, 0, true).turn, [0.0; 2]);
+        assert_eq!(tracker.predict(&v, c3, 52_000_000, 0, true, [0.0; 2]).turn, [0.0; 2]);
     }
 
     #[test]
