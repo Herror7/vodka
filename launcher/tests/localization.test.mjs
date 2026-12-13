@@ -141,6 +141,18 @@ test('PlayStation input uses one localized select and preserves effects while SD
   }
 })
 
+test('Graphics offers display sync as one localized choice shared with F10', async () => {
+  assert.equal(graphicsTabFields.filter(key => key === 'display_sync').length, 1)
+  assert.ok(!launchFields.some(field => ['allowTearing', 'vsync'].includes(field.key)))
+  for (const code of languages) {
+    const catalog = (await import('../src/locales/' + code + '.ts')).default
+    const choices = ['No tearing', 'VRR (FreeSync / G-SYNC)', 'VSync', 'Allow tearing']
+    assert.equal(new Set(choices.map(label => catalog[label])).size, choices.length, code)
+    assert.ok(catalog[friendlyDescriptions.display_sync].includes('FreeSync'), code)
+    assert.ok(catalog[friendlyDescriptions.display_sync].includes('G-SYNC'), code)
+  }
+})
+
 test('Graphics groups the F9 size with its switch and translates both the label and hint', async () => {
   assert.equal(graphicsTabFields.filter(key => key === 'panel_scale').length, 1)
   assert.equal(graphicsTabFields[graphicsTabFields.indexOf('perfOverlay') + 1], 'panel_scale')
