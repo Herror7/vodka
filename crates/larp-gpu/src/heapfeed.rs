@@ -703,6 +703,12 @@ fn pending_conflicts(
     if lo >= max_end || hi <= min_at {
         return false;
     }
+    // The exact bounds are maintained on insert and rebuilt after a
+    // partial flush. Each endpoint belongs to a nonempty pending write.
+    // Only a query strictly inside the envelope could be in a hole.
+    if lo <= min_at || hi >= max_end {
+        return !pending.is_empty();
+    }
     pending.iter().any(|w| w.at < hi && w.at + u64::from(w.len) > lo)
 }
 
@@ -3954,6 +3960,25 @@ mod coalesce_tests {
         assert_eq!(pending[1], SmallWrite { at: 10, scratch_off: 8, len: 12 });
         assert_eq!(&scratch[0..8], &[0x11; 8]);
         assert_eq!(&scratch[8..20], &[0x22; 12]);
+    }
+
+    #[test]
+    fn pending_envelope_matches_full_scan_at_edges_and_in_holes() {
+        let writes = [
+            SmallWrite { at: 23, len: 2, scratch_off: 0 },
+            SmallWrite { at: 6, len: 3, scratch_off: 2 },
+            SmallWrite { at: 15, len: 1, scratch_off: 5 },
+        ];
+        for pad in [0u64, 1, 4, u64::MAX] {
+            for from in 0u64..30 {
+                for to in from + 1..=31 {
+                    let lo = from.saturating_sub(pad);
+                    let hi = to.saturating_add(pad);
+                    let scan = writes.iter().any(|w| w.at < hi && w.at + u64::from(w.len) > lo);
+                    assert_eq!(pending_conflicts(&writes, 6, 25, from, to, pad), scan);
+                }
+            }
+        }
     }
 
     #[test]
