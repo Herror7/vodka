@@ -1,6 +1,10 @@
 // Full Korean (ko) launcher translations for VODKA.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "Display sync": "화면 동기화",
+  "No tearing": "화면 찢어짐 방지",
+  "VRR (FreeSync / G-SYNC)": "VRR (FreeSync / G-SYNC)",
+  "Enable FreeSync or G-SYNC on your monitor and in the driver first. VRR caps FPS below the refresh rate, including generated frames.": "먼저 모니터와 드라이버에서 FreeSync 또는 G-SYNC를 켜세요. VRR은 생성된 프레임을 포함한 FPS를 화면 주사율보다 낮게 제한합니다.",
   "Aircraft Pitch Forward": "기수 내리기",
   "Lower the nose. Bind both pitch directions to use forward/back for throttle.": "기수를 내립니다. 두 피치 방향에 모두 키를 지정하면 전진과 후진 키로 추력을 조절합니다.",
   "Aircraft Pitch Back": "기수 올리기",

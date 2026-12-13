@@ -1,4 +1,8 @@
 export default {
+  "Display sync": "Ekran senkronizasyonu",
+  "No tearing": "Yırtılma yok",
+  "VRR (FreeSync / G-SYNC)": "VRR (FreeSync / G-SYNC)",
+  "Enable FreeSync or G-SYNC on your monitor and in the driver first. VRR caps FPS below the refresh rate, including generated frames.": "Önce monitörde ve sürücüde FreeSync veya G-SYNC özelliğini açın. VRR, üretilen kareler dahil FPS değerini yenileme hızının altında tutar.",
   "Aircraft Pitch Forward": "Burnu aşağı indir",
   "Lower the nose. Bind both pitch directions to use forward/back for throttle.": "Burnu aşağı indirir. İleri ve geri tuşlarıyla gazı ayarlamak için her iki yunuslama yönüne de tuş atayın.",
   "Aircraft Pitch Back": "Burnu yukarı kaldır",

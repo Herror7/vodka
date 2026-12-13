@@ -1149,7 +1149,7 @@ impl Presenting {
 
     fn present(&self) {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
-        let (sync_interval, flags) = crate::host::present_params();
+        let (sync_interval, flags) = crate::display_sync::present_params();
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
         crate::host::presented(unsafe { self.swap_chain.Present(sync_interval, flags) });
         PRESENTED.fetch_add(1, Relaxed);
@@ -1320,6 +1320,7 @@ fn switch(
         drop_finished(presenting);
         forget_inputs();
         GENERATED_EACH.store(0, Relaxed);
+        crate::display_sync::generated(0);
         RUNNING.store(0, Relaxed);
         tracing::info!("frame generation: off; the title's frames are presented as they are");
         return 0;
@@ -1427,6 +1428,7 @@ pub(crate) fn present(
     let inputs = held(&SUBMITTED).take();
     // Why this frame is presented as it is, if it is.
     let aside = |p: &mut Presenting, counter: &AtomicU64| {
+        crate::display_sync::generated(0);
         counter.fetch_add(1, Relaxed);
         p.anew = true;
         p.earlier = None;
@@ -1588,6 +1590,7 @@ pub(crate) fn present(
             }
         }
         // The title's picture is in ours: shown from there, once.
+        crate::display_sync::generated(0);
         p.anew = true;
         p.earlier = None;
         p.show(host, Shown::Kept);
@@ -1598,6 +1601,7 @@ pub(crate) fn present(
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
+    crate::display_sync::generated(each);
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
     p.show(host, Shown::Generated(0));
@@ -1659,6 +1663,7 @@ fn dlss_status(asked: u32, most: u32, recent: Option<u64>) -> String {
 
 /// Streamline's frame generation off, its resources kept.
 fn streamline_off() {
+    crate::display_sync::generated(0);
     crate::streamline::dlssg(false, 1);
     SL_PRESENTS.store(0, Relaxed);
     SL_EACH.store(0, Relaxed);
@@ -1752,6 +1757,7 @@ fn streamline_frame(
     }
     static SL_WAS_ON: AtomicBool = AtomicBool::new(false);
     let off = |earlier: &mut Option<View>, counter: &AtomicU64, reason: &'static str| {
+        crate::display_sync::generated(0);
         counter.fetch_add(1, Relaxed);
         SL_PRESENTS.store(0, Relaxed);
         *earlier = None;
@@ -1963,6 +1969,7 @@ fn streamline_frame(
             // Focus recovery already cleared the previous view and tried Off.
             // Do not send a second slDLSSGSetOptions on this frame (#227).
             FAILED[Generator::Dlss.index()].fetch_add(1, Relaxed);
+            crate::display_sync::generated(0);
             SL_WAS_ON.store(false, Relaxed);
             tracing::warn!(
                 requested = count,
@@ -2014,6 +2021,7 @@ fn streamline_frame(
             0
         };
         crate::overlay::perf::presented_more(u64::from(extra));
+        crate::display_sync::generated(extra.min(active_count));
         // What the menu offers and a count asked for is held to (monotonic: a
         // transient 1 on resume never downgrades an offered 4x).
         raise_most(&DLSS_MOST, most);
@@ -2041,6 +2049,7 @@ fn streamline_frame(
     } else {
         // Issue #205: persistent slDLSSGGetState failures must still feed stuck-FG recovery
         // rather than silently bypassing it.
+        crate::display_sync::generated(0);
         (u32::MAX, 1)
     };
     static STUCK: AtomicU32 = AtomicU32::new(0);
