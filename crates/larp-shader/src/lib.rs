@@ -126,6 +126,7 @@ pub fn sources() -> &'static [&'static str] {
 /// [`emit::shader_opt`] mask directly, so `LARP_AMD_FAST_FP` changes their
 /// keys only through that mask.
 pub const SWITCHES: &[&str] = &[
+    "LARP_AUTO_LANE_PAIRS",
     "LARP_BVH_FENCES",
     "LARP_CLASSIFIER_UINT",
     "LARP_COHERENT_VIEWS",

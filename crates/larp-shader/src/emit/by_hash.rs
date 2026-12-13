@@ -676,6 +676,29 @@ fn feed_water_fallback(f: &mut Feed, hash: u64) -> bool {
     true
 }
 
+static AUTO_PAIRS: std::sync::OnceLock<fn(u64, [u32; 3], u32, u32)> = std::sync::OnceLock::new();
+
+fn auto_pair_host(nvidia: bool, wine: bool, wave_ops: bool, min: u32, max: u32) -> bool {
+    nvidia && !wine && wave_ops && (min, max) == (32, 32)
+}
+
+/// Enables automatic Wave32 lane-pairing on native NVIDIA fixed-Wave32 devices for
+/// any barrier-free, LDS-free console Wave64 compute shader whose stock Wave32
+/// translation had to insert Wave64-emulation group barriers.
+pub fn enable_auto_lane_pairs(
+    wine: bool,
+    wave_ops: bool,
+    min: u32,
+    report: fn(u64, [u32; 3], u32, u32),
+) -> bool {
+    auto_pair_host(super::host_nvidia(), wine, wave_ops, min, super::host_max_wave())
+        && AUTO_PAIRS.set(report).is_ok()
+}
+
+pub(super) fn auto_pair_report() -> Option<fn(u64, [u32; 3], u32, u32)> {
+    AUTO_PAIRS.get().copied()
+}
+
 /// [`rules_for`] of a program no table names.
 pub const NO_RULES: [u8; 32] = [0; 32];
 

@@ -14,6 +14,16 @@ thread_local! {
     pub(crate) static HEAP_HANDLES: std::cell::RefCell<Vec<(bool, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+thread_local! {
+    /// Number of live `dx.op.barrier` calls in the most recently finished shader
+    /// on this thread.
+    static LAST_BARRIERS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn last_barriers() -> u32 {
+    LAST_BARRIERS.get()
+}
+
 /// Where the shader reads its user data: `b0` in this space.
 pub const USER_DATA_SPACE: u32 = 0;
 /// Where immediate samplers are bound: `s<n>` in this space.
@@ -920,6 +930,7 @@ impl Shader {
                 self.flags |= flags::WAVE_OPS;
             }
         }
+        LAST_BARRIERS.set(self.m.barrier_count());
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {
