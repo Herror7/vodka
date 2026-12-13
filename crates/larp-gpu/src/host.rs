@@ -15374,9 +15374,16 @@ fn buffers() -> u32 {
 // The window thread only invalidates. Read the current output on the
 // presenting thread so a move, Alt+Enter or a refresh change picks up
 // the monitor under the game, including in windowed mode.
-static OUTPUT_CHANGED: AtomicBool = AtomicBool::new(false);
+pub(crate) static OUTPUT_CHANGED: AtomicBool = AtomicBool::new(false);
+static DISPLAY_CHANGED: AtomicBool = AtomicBool::new(false);
 
-fn sync_output(hwnd: HWND, width: u32, height: u32, flags: DXGI_SWAP_CHAIN_FLAG) {
+fn sync_output(
+    hwnd: HWND,
+    width: u32,
+    height: u32,
+    flags: DXGI_SWAP_CHAIN_FLAG,
+    refresh: &mut crate::display_sync::refresh::Cache,
+) {
     use windows::Win32::Graphics::Gdi::{
         DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW,
         MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow,
@@ -15399,11 +15406,17 @@ fn sync_output(hwnd: HWND, width: u32, height: u32, flags: DXGI_SWAP_CHAIN_FLAG)
             false
         }
     };
-    crate::display_sync::output(fits && flags.contains(DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING), mode.dmDisplayFrequency);
+    if DISPLAY_CHANGED.swap(false, Ordering::AcqRel) {
+        *refresh = Default::default();
+    }
+    let allow = fits && flags.contains(DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
+    let millihz = if allow { refresh.millihz(&monitor.szDevice, mode.dmDisplayFrequency) } else { 0 };
+    crate::display_sync::output(allow, millihz);
 }
 
 struct Presenter {
     swap_chain: IDXGISwapChain3,
+    refresh: crate::display_sync::refresh::Cache,
     // ResizeBuffers must repeat the creation flags even after an F10 change.
     flags: DXGI_SWAP_CHAIN_FLAG,
     width: u32,
@@ -16193,7 +16206,7 @@ impl Host {
             }
         }
         if OUTPUT_CHANGED.load(Ordering::Acquire) && OUTPUT_CHANGED.swap(false, Ordering::AcqRel) {
-            sync_output(p.hwnd, width, height, p.flags);
+            sync_output(p.hwnd, width, height, p.flags, &mut p.refresh);
         }
         // Select one scene for generation, both warp paths, readbacks and direct
         // presentation. The title keeps its unmodified image and temporal history.
@@ -16482,7 +16495,8 @@ impl Host {
             }
             let copy = self.new_list()?;
             copy.close();
-            sync_output(hwnd, width, height, flags);
+            let mut refresh = Default::default();
+            sync_output(hwnd, width, height, flags, &mut refresh);
             let (sync_interval, present_flags) = crate::display_sync::present_params();
             tracing::info!(
                 width,
@@ -16497,6 +16511,7 @@ impl Host {
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
+                refresh,
                 flags,
                 width,
                 height,
@@ -17620,6 +17635,9 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         WM_ACTIVATE | WM_SIZE | WM_DISPLAYCHANGE | WM_DPICHANGED | WM_WINDOWPOSCHANGED
     );
     if watched && hwnd as usize == shown {
+        if message == WM_DISPLAYCHANGE {
+            DISPLAY_CHANGED.store(true, Ordering::Release);
+        }
         OUTPUT_CHANGED.store(true, Ordering::Release);
     }
     let borderless = if watched && hwnd as usize == shown {
@@ -19121,13 +19139,14 @@ mod borderless_tests {
                 Flags: flags.0 as u32, ..Default::default()
             };
             let chain = factory.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?;
+            let mut refresh = Default::default();
             for (width, height) in [(320, 180), (640, 360)] {
                 if width != desc.Width {
                     chain.ResizeBuffers(BUFFERS, width, height, desc.Format, flags)?;
                 }
-                sync_output(hwnd, width, height, flags);
                 for mode in [Mode::Default, Mode::Vrr, Mode::Vsync, Mode::Tearing] {
                     sync::ask(mode);
+                    sync_output(hwnd, width, height, flags, &mut refresh);
                     let (interval, present) = sync::present_params();
                     let result = present_swap_chain(&chain);
                     eprintln!("{width}x{height} {} Present({interval}, {present:?}) {result:?}", sync::status());
@@ -19135,6 +19154,7 @@ mod borderless_tests {
                     assert_eq!(result.0, 0);
                     assert!(sync::panel_label().len() + "Sync ".len() <= 30);
                     assert_eq!(interval, u32::from(mode == Mode::Vsync));
+                    assert_eq!(sync::paced_by_display(), matches!(mode, Mode::Vrr | Mode::Vsync));
                     assert_eq!(present == DXGI_PRESENT_ALLOW_TEARING, matches!(mode, Mode::Vrr | Mode::Tearing));
                 }
             }
@@ -19146,14 +19166,18 @@ mod borderless_tests {
                 if desc.AttachedToDesktop.as_bool() {
                     let r = desc.DesktopCoordinates;
                     SetWindowPos(hwnd, None, r.left, r.top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER)?;
-                    sync_output(hwnd, 640, 360, flags);
+                    sync_output(hwnd, 640, 360, flags, &mut refresh);
                     eprintln!("output {i} at ({}, {}) {}", r.left, r.top, sync::status());
                     present_swap_chain(&chain).ok()?;
                 }
             }
             let title = std::time::Duration::from_micros(16_667);
-            sync::output(true, 120);
+            sync::output(true, 59_940);
+            assert_eq!(sync::panel_label(), "VRR limit 56.94 fps");
+            assert_eq!(sync::status(), "VRR requested, 59.94 Hz, limit 56.94 fps");
             sync::generated(1);
+            assert!(sync::status().ends_with("(2x, 28.470 rendered)"));
+            sync::output(true, 120_000);
             assert_eq!(sync::interval(title).as_nanos(), 17_094_018);
             assert_eq!(sync::picture_step(title, 2).as_nanos(), 8_547_009);
             sync::reported(1);
@@ -19172,10 +19196,11 @@ mod borderless_tests {
             assert_eq!(sync::picture_step(title, 2), title / 2);
             sync::ask(Mode::Vrr);
             sync::output(true, 0);
+            assert!(!sync::paced_by_display());
             assert_eq!(sync::present_params(), (0, DXGI_PRESENT(0)));
             assert_eq!(sync::interval(title), title);
             assert_eq!(sync::panel_label(), "No tearing (fallback)");
-            sync_output(hwnd, u32::MAX, u32::MAX, flags);
+            sync_output(hwnd, u32::MAX, u32::MAX, flags, &mut refresh);
             assert_eq!(sync::present_params(), (0, DXGI_PRESENT(0)));
             assert_eq!(sync::interval(title), title);
             sync::generated(0);
