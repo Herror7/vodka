@@ -5241,18 +5241,21 @@ impl<'a> Lower<'a> {
         if let Some(g) = guard {
             missing = self.s.m.bin(c, Bin::And, missing, g);
         }
-        let places = k(self, MEMORY_FAULTS - 1);
-        let place = self.s.m.bin(c, Bin::URem, page, places);
-        let one = k(self, 1);
-        let place = self.s.m.bin(c, Bin::Add, place, one);
-        let k2 = k(self, 2);
-        let place = self.s.m.bin(c, Bin::Shl, place, k2);
         let faults = self.s.root_uav_handle(SLOT_FAULTS);
         let void = self.s.t.void;
         let mask = self.s.m.i8(1);
         let at = self.begin_guarded(Some(missing));
+        // Compute the fault-ring slot inside the cold missing-page branch so the
+        // non-power-of-two `urem(page, MEMORY_FAULTS - 1)` never runs on the hot path.
+        let fc = self.cur;
+        let places = k(self, MEMORY_FAULTS - 1);
+        let place = self.s.m.bin(fc, Bin::URem, page, places);
+        let one = k(self, 1);
+        let place = self.s.m.bin(fc, Bin::Add, place, one);
+        let k2 = k(self, 2);
+        let place = self.s.m.bin(fc, Bin::Shl, place, k2);
         self.s.op(
-            self.cur,
+            fc,
             "rawBufferStore.i32",
             Attr::NoUnwind,
             void,
