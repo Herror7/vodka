@@ -107,7 +107,7 @@ mod partial_wave_tests;
 #[cfg(test)]
 mod buffer_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{classifier_uint, code_key, rules_for};
+pub use by_hash::{classifier_uint, code_key, enable_auto_lane_pairs, rules_for};
 pub mod sites;
 mod container;
 mod counted;
@@ -1133,6 +1133,7 @@ fn emit_forms(
     // and its lowering details by its own hash ([`by_hash::Lowering`])
     let _lowering = by_hash::enter_lowering(by_hash::lowering(c));
     let chosen = choose_form(c, native, p, st, io, res)?;
+    let stock_barriers = shader::last_barriers();
     // Only the winning attempt matters. For instance, 2cc4c197ee29e291
     // discards an earlier attempt with a divergent barrier.
     let need_pairs = chosen.loop_barriers || chosen.split_lds_atomics;
@@ -1142,7 +1143,18 @@ fn emit_forms(
     } else {
         "multiple returning LDS counter atomics"
     };
-    paired_or_refused_for(Ok(chosen.shader), paired, hash, lower::host_max_wave() == 32, hazard)
+    let mut shader = paired_or_refused_for(Ok(chosen.shader), paired, hash, lower::host_max_wave() == 32, hazard)?;
+    if !need_pairs
+        && let Some(report) = by_hash::auto_pair_report()
+        && stock_barriers > 0
+        && by_hash::rule(c).is_none()
+        && !ir::stall_guard_off()
+        && let Some((threads, paired_barriers)) =
+            try_auto_lane_pairs(&mut shader, native, p, stock_barriers, || lane_pairs(c, native, p))
+    {
+        report(hash, threads, stock_barriers, paired_barriers);
+    }
+    Ok(shader)
 }
 
 /// Keep the pairing decisions attached to their form through widening and retries.
@@ -1768,6 +1780,51 @@ fn corner_index_mask() -> u32 {
     } else {
         0x3FF
     }
+}
+
+/// Automatically upgrades any barrier-free, LDS-free console Wave64 compute shader
+/// (whose thread group is a multiple of 64) to Wave32 lane-pairs when the stock
+/// Wave32 translation inserted Wave64-emulation barriers and lane-pairs strictly
+/// reduces the barrier count with an identical host interface.
+fn try_auto_lane_pairs(
+    stock: &mut HostShader,
+    native: &NativeProgram,
+    p: &ir::Program,
+    stock_barriers: u32,
+    pair: impl FnOnce() -> Result<(HostShader, Option<u32>), ShaderError>,
+) -> Option<([u32; 3], u32)> {
+    let crate::native::StageIo::Cs(cs) = &native.io else { return None };
+    let group: u32 = cs.threads.iter().product();
+    if native.stage != HwStage::Cs
+        || !native.wave64
+        || group < 64
+        || !group.is_multiple_of(64)
+        || cs.lds_bytes() != 0
+        || p.blocks.iter().flat_map(|b| &b.insts).any(|i| i.name() == "s_barrier")
+    {
+        return None;
+    }
+    let Ok((paired, Some(32))) = pair() else { return None };
+    let paired_barriers = shader::last_barriers();
+    if paired_barriers >= stock_barriers {
+        return None;
+    }
+    if paired.stage != stock.stage
+        || paired.user_data != stock.user_data
+        || paired.samplers != stock.samplers
+        || paired.static_samplers != stock.static_samplers
+        || paired.root_cbvs != stock.root_cbvs
+        || paired.root_srvs != stock.root_srvs
+        || paired.root_uavs != stock.root_uavs
+        || paired.root_indexed_views != stock.root_indexed_views
+        || paired.half_views != stock.half_views
+        || paired.slot_views != stock.slot_views
+        || paired.constant_reads != stock.constant_reads
+    {
+        return None;
+    }
+    *stock = paired;
+    Some((cs.threads, paired_barriers))
 }
 
 /// A console wave64 compute program for a host of 32-lane waves, exact and without a group
