@@ -59,6 +59,10 @@ static ENV_INIT: OnceLock<()> = OnceLock::new();
 
 /// Tunables (initialized once from `LARP_FRAME_WARP_*`, live-updatable).
 static WITH_FG: AtomicBool = AtomicBool::new(false);
+/// Opt-in 3rd-person orbit camera translation (`LARP_FRAME_WARP_ORBIT=1`).
+/// Off by default: rotation-only reprojection (`cur_pos == prev_pos`) avoids
+/// 3rd-person foreground character parallax tearing when turning.
+static ORBIT: AtomicBool = AtomicBool::new(false);
 /// Default 1.9 deg keeps `nvngx_latewarp.dll` on its clean single-pass gather kernel (<2.0 deg).
 static MAX_DEG_BITS: AtomicU32 = AtomicU32::new(1.9f32.to_bits());
 static INPUT_DELAY_MS_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
@@ -99,6 +103,10 @@ pub fn init_from_env() {
         if let Ok(v) = std::env::var("LARP_FRAME_WARP_WITH_FG") {
             let on = matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes");
             WITH_FG.store(on, Ordering::Relaxed);
+        }
+        if let Ok(v) = std::env::var("LARP_FRAME_WARP_ORBIT") {
+            let on = matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes");
+            ORBIT.store(on, Ordering::Relaxed);
         }
         if let Ok(v) = std::env::var("LARP_FRAME_WARP_MAX_DEG")
             && let Ok(deg) = v.trim().parse::<f32>()
@@ -1020,6 +1028,7 @@ impl NgxLatewarpState {
         out_size: [u32; 2],
         depth_size: [u32; 2],
         depth_inverted: bool,
+        jitter: [f32; 2],
         target: &View,
         rendered: &View,
     ) -> bool {
@@ -1137,6 +1146,8 @@ impl NgxLatewarpState {
         map.set_i32(c"Latewarp.IsRenderedFrame", 0);
         map.set_u32(c"Latewarp.EvalFlags", 0);
         map.set_u32(c"Latewarp.UsePremultiplyUIAlpha", 0);
+        map.set_f32(c"Jitter.Offset.X", jitter[0]);
+        map.set_f32(c"Jitter.Offset.Y", jitter[1]);
         self.frame_id = self.frame_id.wrapping_add(1);
         map.set_u32(c"Latewarp.FrameID", self.frame_id);
 
@@ -1281,6 +1292,7 @@ pub(crate) struct WarpFrameInputs {
     pub(crate) depth: ID3D12Resource,
     pub(crate) depth_size: [u32; 2],
     pub(crate) depth_inverted: bool,
+    pub(crate) jitter: [f32; 2],
     pub(crate) reset: bool,
     pub(crate) view: View,
     pub(crate) consumed: ConsumedInput,
@@ -1476,7 +1488,8 @@ pub(crate) fn record_warp(
     }
     let output = eng.output.as_ref()?.clone();
 
-    let target_view = orbit_view(&inputs.view, dyaw, dpitch, pred.radius);
+    let radius = if ORBIT.load(Ordering::Relaxed) { pred.radius } else { 0.0 };
+    let target_view = orbit_view(&inputs.view, dyaw, dpitch, radius);
 
     eng.frame_counter = eng.frame_counter.wrapping_add(1);
     if eng.timer.is_none() {
@@ -1521,6 +1534,7 @@ pub(crate) fn record_warp(
             out_size,
             inputs.depth_size,
             inputs.depth_inverted,
+            inputs.jitter,
             &target_view,
             &inputs.view,
         )
@@ -1564,6 +1578,7 @@ pub(crate) fn record_warp(
             age_ms = format_args!("{age_ms:.1}"),
             warp_deg = format_args!("{turn_deg:.2}"),
             warped,
+            orbit = ORBIT.load(Ordering::Relaxed),
             first_person = FIRST_PERSON.load(Ordering::Relaxed),
             "frame warp (Reflex 2): telemetry"
         );
