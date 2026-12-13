@@ -994,13 +994,20 @@ impl PoseTracker {
                 let old = self.lead[i];
                 // A lead the other way is first taken back, then grown from nothing.
                 let want = if old * (ahead[i] + goal[i]) < 0.0 { 0.0 } else { ahead[i] + goal[i] };
-                let quick = want == 0.0 || want.abs() < 0.5 * old.abs();
-                let mut step = (want - old) * if quick { alpha.max(0.88) } else { gentle };
+                let quick = want.abs() < 0.5 * old.abs();
+                // Input that has stopped or turned round takes the whole lead back at once, as far
+                // as the camera's own step hides it.
+                let mut step = (want - old) * if want == 0.0 { 1.0 } else if quick { alpha.max(0.88) } else { gentle };
                 if step * old < 0.0 {
                     let most = take_back(old, observed[i]);
                     step = step.clamp(-most, most);
                 }
                 let mut lead = old + step;
+                // A lead too small to see is none: left to halve for ever it would hold back the
+                // lead of a turn the other way.
+                if lead.abs() < 2e-5 {
+                    lead = 0.0;
+                }
                 // While the lead grows the warp does not turn the frame back: the lead is at
                 // least what the frame was drawn ahead by, up to what is wanted.
                 if want.abs() > old.abs() && want * old >= 0.0 {
@@ -1152,17 +1159,14 @@ pub fn draw_ahead(camera: &mut [[f32; 4]; 4], origin: [f64; 3]) {
 }
 
 /// The most of a lead `old` (radians) that is taken back in a frame in which the title's own
-/// camera turned by `moved`: a part of the camera's own step, so that the picture's speed
-/// changes little from one frame to the next and it does not step backwards while the camera
-/// still moves; a slow creep when the camera is at rest.
+/// camera turned by `moved`: the camera's whole own step. The title's camera stops within a frame
+/// or two of the stick being let go, so a lead taken back slowly is still there when the camera
+/// is at rest, and the picture is then seen to slide back; taken back within the camera's last
+/// moving frames it only shortens their step, and the picture never steps backwards. What is
+/// still left with the camera at rest settles in about three frames.
 fn take_back(old: f64, moved: f64) -> f64 {
-    let creep = (0.15 * old.abs()).max(0.0005);
-    let with = moved.abs();
-    if moved * old < 0.0 {
-        // The camera already turns the other way.
-        return (0.5 * with).max(creep);
-    }
-    (0.1 * with).max((0.35 * old.abs()).min(with)).max(creep)
+    let settle = (0.35 * old.abs()).max(0.0008);
+    moved.abs().max(settle)
 }
 
 /// The part of a foretold turn that is made, by its speed (radians a second): none under a
