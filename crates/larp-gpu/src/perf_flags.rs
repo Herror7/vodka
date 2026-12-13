@@ -71,6 +71,13 @@ pub(crate) fn upload_heap_retain() -> bool {
     env_bool(&ON, "LARP_UPLOAD_HEAP_RETAIN", "bounded upload heap reserve")
 }
 
+/// Bound optional sparse idle-eviction work per submission.
+#[inline]
+pub(crate) fn sparse_slice() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_SPARSE_SLICE", "bounded sparse idle eviction")
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;

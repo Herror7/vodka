@@ -101,6 +101,22 @@ pub(crate) fn async_compute() -> bool {
     })
 }
 
+/// `LARP_ASYNC_DEP_SCHED` defaults on. Off values preserve the old whole-flight wait.
+pub(crate) fn dep_sched() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_ASYNC_DEP_SCHED").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO")
+        )
+    })
+}
+
+/// Return the prelude split where a signal can sit behind layer sends.
+pub(crate) fn sends_boundary(wanted: bool, prelude: usize, lists: usize) -> Option<usize> {
+    (wanted && prelude > 0 && prelude < lists).then_some(prelude)
+}
+
 /// The D3D12 command queue type for host queue [`COMPUTE`].
 pub(crate) fn compute_type() -> D3D12_COMMAND_LIST_TYPE {
     if async_compute() {
@@ -487,4 +503,17 @@ pub(crate) fn line(frames: f64) {
         u[GRAPHICS][2],
         u[COMPUTE][2],
     );
+}
+
+#[cfg(test)]
+mod whiskey_dependency_tests {
+    use super::sends_boundary;
+
+    #[test]
+    fn cuts_only_when_title_lists_follow_sends() {
+        assert_eq!(sends_boundary(true, 3, 7), Some(3));
+        assert_eq!(sends_boundary(false, 3, 7), None);
+        assert_eq!(sends_boundary(true, 0, 7), None);
+        assert_eq!(sends_boundary(true, 7, 7), None);
+    }
 }
