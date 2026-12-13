@@ -17,9 +17,11 @@ pub enum Mode {
 }
 
 static ASKED: AtomicU8 = AtomicU8::new(Mode::Default as u8);
-static CAN_TEAR: AtomicBool = AtomicBool::new(false);
-static HZ: AtomicU32 = AtomicU32::new(0);
+// Publish support and refresh together on monitor changes. Zero means
+// protected presentation only, one means allowed but refresh unknown.
+static OUTPUT: AtomicU32 = AtomicU32::new(0);
 static EXTRA: AtomicU32 = AtomicU32::new(0);
+static LAST_REPORT: AtomicU32 = AtomicU32::new(0);
 
 pub fn ask(mode: Mode) {
     ASKED.store(mode as u8, Relaxed);
@@ -50,8 +52,7 @@ pub(crate) fn vsync_requested() -> bool {
 /// Update only on creation, resize or a window/display change. No
 /// enumeration, driver calls or allocations in the frame clock.
 pub(crate) fn output(can_tear: bool, hz: u32) {
-    HZ.store(hz, Relaxed);
-    CAN_TEAR.store(can_tear, Relaxed);
+    OUTPUT.store(if can_tear { hz.max(1) } else { 0 }, Relaxed);
 }
 
 // Leave room for timing jitter and fractional desktop modes (e.g. 59.94 Hz).
@@ -81,7 +82,7 @@ fn effective(mode: Mode, hz: u32) -> Mode {
             );
         }
     }
-    resolve(mode, CAN_TEAR.load(Relaxed), hz, blocked)
+    resolve(mode, hz != 0, hz, blocked)
 }
 
 impl Mode {
@@ -95,14 +96,28 @@ impl Mode {
 }
 
 pub(crate) fn present_params() -> (u32, DXGI_PRESENT) {
-    effective(requested(), HZ.load(Relaxed)).params()
+    effective(requested(), OUTPUT.load(Relaxed)).params()
 }
 
 /// A generator can remain configured while paused (menus, missing
 /// inputs, focus changes). Only budget pictures it actually produces.
 pub(crate) fn generated(extra: u32) {
-    // The supported generators output at most four pictures per frame.
-    EXTRA.store(extra.min(3), Relaxed);
+    let extra = extra.min(3);
+    LAST_REPORT.store(extra, Relaxed);
+    EXTRA.store(extra, Relaxed);
+}
+
+/// SDK counters cover individual presents. A single missing picture
+/// shouldn't raise the render cap for one tick. Take the larger of the
+/// last two reports, reacting immediately to an increase. Explicit mode
+/// changes and pauses bypass this filter through `generated`.
+pub(crate) fn reported(extra: u32) {
+    EXTRA.store(report_budget(&LAST_REPORT, extra), Relaxed);
+}
+
+fn report_budget(previous: &AtomicU32, extra: u32) -> u32 {
+    let extra = extra.min(3);
+    extra.max(previous.swap(extra, Relaxed))
 }
 
 fn limited_interval(requested: Duration, fps: u32, multiplier: u32) -> Duration {
@@ -113,19 +128,41 @@ fn limited_interval(requested: Duration, fps: u32, multiplier: u32) -> Duration 
 /// Pace the title once per real frame. Generated pictures share its
 /// budget. Don't sleep a second time on the presenting or input thread.
 pub(crate) fn interval(title: Duration) -> Duration {
+    paced(title, EXTRA.load(Relaxed) + 1)
+}
+
+fn paced(step: Duration, multiplier: u32) -> Duration {
     if requested() == Mode::Vrr
-        && CAN_TEAR.load(Relaxed)
-        && let Some(fps) = ceiling(HZ.load(Relaxed))
+        && let Some(fps) = ceiling(OUTPUT.load(Relaxed))
     {
-        return limited_interval(title, fps, EXTRA.load(Relaxed) + 1);
+        return limited_interval(step, fps, multiplier);
     }
-    title
+    step
+}
+
+/// The local generator smooths its estimate of the real frame interval.
+/// During a transition that estimate can still be shorter than the VRR
+/// budget. Space its queued pictures without another wait on the title.
+pub(crate) fn picture_step(estimate: Duration, pictures: u32) -> Duration {
+    paced(estimate / pictures, 1)
+}
+
+pub(crate) fn panel_label() -> String {
+    let hz = OUTPUT.load(Relaxed);
+    let mode = requested();
+    match effective(mode, hz) {
+        Mode::Vrr => format!("VRR limit {} fps", ceiling(hz).unwrap()),
+        Mode::Vsync => "VSync".into(),
+        Mode::Tearing => "Tearing allowed".into(),
+        Mode::Default if mode != Mode::Default => "No tearing (fallback)".into(),
+        Mode::Default => "No tearing".into(),
+    }
 }
 
 /// F10 describes the requested presentation path, never claims to know
 /// whether the monitor is actually varying its refresh.
 pub fn status() -> String {
-    let hz = HZ.load(Relaxed);
+    let hz = OUTPUT.load(Relaxed);
     let mode = requested();
     match effective(mode, hz) {
         Mode::Vrr => {
@@ -139,6 +176,7 @@ pub fn status() -> String {
         Mode::Default if mode == Mode::Vsync => {
             "VSync unavailable with DLSS-G, using no tearing".into()
         }
+        Mode::Default if mode == Mode::Vrr && hz != 0 => "Refresh unknown, using no tearing".into(),
         Mode::Default if mode != Mode::Default => {
             "Unavailable on this output, using no tearing".into()
         }
@@ -172,6 +210,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn isolated_misses_do_not_oscillate_the_vrr_budget() {
+        let last = AtomicU32::new(0);
+        let samples = [0, 1, 0, 1, 3, 2, 2, 0, 0, 1, u32::MAX];
+        assert_eq!(
+            samples.map(|extra| report_budget(&last, extra)),
+            [0, 1, 1, 1, 3, 3, 2, 2, 0, 1, 3]
+        );
     }
 
     #[test]
