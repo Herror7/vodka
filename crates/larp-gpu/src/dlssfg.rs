@@ -1241,9 +1241,7 @@ impl Presenting {
 
     fn present(&self) {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
-        let (sync_interval, flags) = crate::display_sync::present_params();
-        // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        crate::host::presented(unsafe { self.swap_chain.Present(sync_interval, flags) });
+        let _ = crate::host::present_swap_chain(&self.swap_chain);
         PRESENTED.fetch_add(1, Relaxed);
     }
 
@@ -1697,7 +1695,7 @@ pub(crate) fn present(
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
     p.show(host, Shown::Generated(0));
-    let step = p.interval / (each + 1);
+    let step = crate::display_sync::picture_step(p.interval, each + 1);
     for k in 1..each {
         p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
     }
@@ -2115,7 +2113,7 @@ fn streamline_frame(
     // This reading covers the preceding interval. Exclude transitions and
     // record it before F9 applies its post-rearm grace estimate.
     SL_PRESENTS.store(recent_presents(SL_PRESENTS.load(Relaxed), continuous, state), Relaxed);
-    let (status, presented) = if let Some((status, presented, most)) = state {
+    let (status, presented, budget) = if let Some((status, presented, most)) = state {
         // The panel's shown rate (F9) counts only the frames Streamline actually
         // generated. Allow a brief post-rearm grace window (5 presents) so
         // Alt-Tab recovery does not flicker to 1x, but never fabricate generated
@@ -2130,7 +2128,6 @@ fn streamline_frame(
             0
         };
         crate::overlay::perf::presented_more(u64::from(extra));
-        crate::display_sync::generated(extra.min(active_count));
         // What the menu offers and a count asked for is held to (monotonic: a
         // transient 1 on resume never downgrades an offered 4x).
         raise_most(&DLSS_MOST, most);
@@ -2154,13 +2151,19 @@ fn streamline_frame(
                 "DLSS frame generation: running"
             );
         }
-        (status, presented)
+        (status, presented, extra.min(active_count))
     } else {
         // Issue #205: persistent slDLSSGGetState failures must still feed stuck-FG recovery
         // rather than silently bypassing it.
-        crate::display_sync::generated(0);
-        (u32::MAX, 1)
+        (u32::MAX, 1, 0)
     };
+    if !focused || (state.is_some() && status != 0) {
+        crate::display_sync::generated(0);
+    } else if changed || focus_regained || active_count != count {
+        crate::display_sync::generated(budget);
+    } else {
+        crate::display_sync::reported(budget);
+    }
     static STUCK: AtomicU32 = AtomicU32::new(0);
     static TRIES: AtomicU32 = AtomicU32::new(0);
     static LAST_RETRY: Mutex<Option<Instant>> = Mutex::new(None);
