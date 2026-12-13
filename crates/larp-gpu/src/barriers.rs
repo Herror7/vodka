@@ -1374,8 +1374,10 @@ fn compute_layout(layout: u32) -> u32 {
         | LAYOUT_COPY_SOURCE
         | LAYOUT_COPY_DEST
         | 24..=29 => layout,
-        // DIRECT_QUEUE_* (16..=21) -> COMPUTE_QUEUE_* (24..=29)
-        16..=21 => layout + 8,
+        // DIRECT_QUEUE_* (18..=23) -> COMPUTE_QUEUE_* (24..=29), in the
+        // same order: COMMON, GENERIC_READ, UNORDERED_ACCESS,
+        // SHADER_RESOURCE, COPY_SOURCE, COPY_DEST.
+        18..=23 => layout + 6,
         // Graphics-only layouts (RENDER_TARGET, DEPTH_STENCIL_*, RESOLVE_*, etc.)
         _ => LAYOUT_COMMON,
     }
@@ -1396,11 +1398,11 @@ fn compute_texture_side(sync: u32, access: u32, layout: u32) -> (u32, u32, u32) 
     // Valid compute-queue texture accesses per layout.
     let layout_mask = match layout {
         LAYOUT_COMMON | 24 => ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE | ACCESS_COPY_DEST | ACCESS_COPY_SOURCE,
-        LAYOUT_GENERIC_READ | 27 => ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE,
-        LAYOUT_UNORDERED_ACCESS | 29 => ACCESS_UNORDERED_ACCESS,
-        LAYOUT_SHADER_RESOURCE | 28 => ACCESS_SHADER_RESOURCE,
-        LAYOUT_COPY_SOURCE | 25 => ACCESS_COPY_SOURCE,
-        LAYOUT_COPY_DEST | 26 => ACCESS_COPY_DEST,
+        LAYOUT_GENERIC_READ | 25 => ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE,
+        LAYOUT_UNORDERED_ACCESS | 26 => ACCESS_UNORDERED_ACCESS,
+        LAYOUT_SHADER_RESOURCE | 27 => ACCESS_SHADER_RESOURCE,
+        LAYOUT_COPY_SOURCE | 28 => ACCESS_COPY_SOURCE,
+        LAYOUT_COPY_DEST | 29 => ACCESS_COPY_DEST,
         _ => 0,
     };
     let is_common_layout = matches!(layout, LAYOUT_COMMON | 24);
@@ -2499,7 +2501,7 @@ mod copy_source_layout_tests {
         assert_eq!(u.sync, [SYNC_NONE, SYNC_COMPUTE_SHADING]);
         assert_eq!(u.access, [ACCESS_NO_ACCESS, ACCESS_UNORDERED_ACCESS]);
 
-        // DIRECT_QUEUE_GENERIC_READ (19) maps to COMPUTE_QUEUE_GENERIC_READ (27) and
+        // DIRECT_QUEUE_GENERIC_READ (19) maps to COMPUTE_QUEUE_GENERIC_READ (25) and
         // strips graphics-only access bits while keeping SHADER_RESOURCE.
         let d = sanitize_compute_texture(&Texture {
             sync: [0x10, SYNC_COPY],
@@ -2511,6 +2513,40 @@ mod copy_source_layout_tests {
         });
         assert_eq!(d.sync, [SYNC_COMPUTE_SHADING, SYNC_COPY]);
         assert_eq!(d.access, [ACCESS_SHADER_RESOURCE, ACCESS_COPY_DEST]);
-        assert_eq!(d.layout, [27, LAYOUT_COPY_DEST]);
+        assert_eq!(d.layout, [25, LAYOUT_COPY_DEST]);
+    }
+
+    #[test]
+    fn compute_layout_maps_each_direct_queue_layout_to_its_compute_twin() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let pairs = [
+            (D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON, D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON),
+            (D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ, D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_GENERIC_READ),
+            (D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS),
+            (D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_SHADER_RESOURCE),
+            (D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_SOURCE, D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_SOURCE),
+            (D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_DEST, D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_DEST),
+        ];
+        for (direct, compute) in pairs {
+            assert_eq!(compute_layout(direct.0 as u32), compute.0 as u32, "{direct:?}");
+            assert_eq!(compute_layout(compute.0 as u32), compute.0 as u32, "{compute:?}");
+        }
+        // Video layouts are not queue twins and fall to COMMON with the
+        // other layouts a compute list cannot name.
+        for video in [D3D12_BARRIER_LAYOUT_VIDEO_ENCODE_READ, D3D12_BARRIER_LAYOUT_VIDEO_ENCODE_WRITE] {
+            assert_eq!(compute_layout(video.0 as u32), LAYOUT_COMMON, "{video:?}");
+        }
+        // Each compute-queue layout keeps the access it allows.
+        let side = |layout: D3D12_BARRIER_LAYOUT, access: u32| {
+            compute_texture_side(SYNC_COMPUTE_SHADING, access, layout.0 as u32).1
+        };
+        assert_eq!(side(D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS), ACCESS_UNORDERED_ACCESS);
+        assert_eq!(side(D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE), ACCESS_SHADER_RESOURCE);
+        assert_eq!(side(D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_SOURCE, ACCESS_COPY_SOURCE), ACCESS_COPY_SOURCE);
+        assert_eq!(side(D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_DEST, ACCESS_COPY_DEST), ACCESS_COPY_DEST);
+        assert_eq!(
+            side(D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_GENERIC_READ, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE),
+            ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE
+        );
     }
 }
