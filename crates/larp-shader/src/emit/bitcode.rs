@@ -548,6 +548,135 @@ impl Module {
         }
     }
 
+    /// Transitive, conservative non-finiteness check for shaders that explicitly
+    /// classify NaN/Inf (`v_cmp*_class_f32/f16`). Unlike [`Self::may_be_non_finite`],
+    /// this defaults unknown ops, incomplete loop-header phis, bitcasts from dynamic
+    /// integers, and budget-exhausted/cyclic graphs to `true` (keep the legacy guard),
+    /// while propagating non-finiteness transitively through float arithmetic and
+    /// stopping at `saturate` (which always clamps NaN/Inf to `[0, 1]`).
+    pub(crate) fn may_be_non_finite_strict(&self, v: V) -> bool {
+        let mut budget = 64u32;
+        self.may_be_non_finite_strict_inner(v, &mut budget)
+    }
+
+    fn may_be_non_finite_strict_inner(&self, v: V, budget: &mut u32) -> bool {
+        if *budget == 0 {
+            return true;
+        }
+        *budget -= 1;
+        match v {
+            V::Const(_) => self.f32_value(v).is_none_or(|x| !x.is_finite()),
+            V::Inst(idx) => {
+                let inst = &self.insts[idx as usize];
+                match &inst.op {
+                    Op::Cast(Cast::UiToFp | Cast::SiToFp, _) => false,
+                    Op::Cast(Cast::Bitcast, x) => match x {
+                        V::Const(_) => self
+                            .int_value(*x)
+                            .is_none_or(|bits| !f32::from_bits(bits as u32).is_finite()),
+                        V::Inst(src_idx) => match &self.insts[*src_idx as usize].op {
+                            Op::Cast(Cast::Bitcast, orig) => {
+                                self.may_be_non_finite_strict_inner(*orig, budget)
+                            }
+                            _ => true,
+                        },
+                        _ => true,
+                    },
+                    Op::Bin(Bin::SDiv, _, _) => true,
+                    Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b)
+                        if matches!(self.types[inst.ty.0 as usize], TypeDef::Float) =>
+                    {
+                        self.may_be_non_finite_strict_inner(*a, budget)
+                            || self.may_be_non_finite_strict_inner(*b, budget)
+                    }
+                    Op::Select(_, t, f) => {
+                        self.may_be_non_finite_strict_inner(*t, budget)
+                            || self.may_be_non_finite_strict_inner(*f, budget)
+                    }
+                    Op::Phi(arms) => {
+                        // A phi with fewer than 2 arms during lowering may be an
+                        // incomplete loop header whose back-edge is not yet patched.
+                        arms.len() < 2
+                            || arms
+                                .iter()
+                                .any(|&(a, _)| self.may_be_non_finite_strict_inner(a, budget))
+                    }
+                    Op::Extract(src, _) => match src {
+                        V::Inst(src_idx) => match &self.insts[*src_idx as usize].op {
+                            Op::Call(f, _) => {
+                                let name = self.funcs[*f as usize].name.as_str();
+                                !(name.starts_with("dx.op.sample")
+                                    || name.starts_with("dx.op.textureGather")
+                                    || name.starts_with("dx.op.cbufferLoadLegacy"))
+                            }
+                            _ => true,
+                        },
+                        _ => true,
+                    },
+                    Op::Call(f, args) => {
+                        let name = self.funcs[*f as usize].name.as_str();
+                        match name {
+                            "dx.op.loadInput.f32" => false,
+                            "dx.op.unary.f32" => {
+                                match args.first().and_then(|&op| self.int_value(op)) {
+                                    // 7 = Saturate: clamps NaN/Inf to [0, 1]
+                                    Some(7) => false,
+                                    // 21 = Exp, 23 = Log, 24 = Sqrt, 25 = Rsqrt
+                                    Some(21 | 23 | 24 | 25) => true,
+                                    // 6 = FAbs, 12 = Cos, 13 = Sin, 22 = Frc, 26..=29 = Round*,
+                                    // 85 = DerivFineX, 86 = DerivFineY
+                                    Some(6 | 12 | 13 | 22 | 26 | 27 | 28 | 29 | 85 | 86) => args
+                                        .get(1)
+                                        .is_none_or(|&a| {
+                                            self.may_be_non_finite_strict_inner(a, budget)
+                                        }),
+                                    _ => true,
+                                }
+                            }
+                            "dx.op.binary.f32" => {
+                                match args.first().and_then(|&op| self.int_value(op)) {
+                                    // 35 = FMax, 36 = FMin
+                                    Some(35 | 36) => {
+                                        args.get(1).is_none_or(|&a| {
+                                            self.may_be_non_finite_strict_inner(a, budget)
+                                        }) || args.get(2).is_none_or(|&b| {
+                                            self.may_be_non_finite_strict_inner(b, budget)
+                                        })
+                                    }
+                                    _ => true,
+                                }
+                            }
+                            "dx.op.tertiary.f32" => {
+                                match args.first().and_then(|&op| self.int_value(op)) {
+                                    // 46 = FMad
+                                    Some(46) => {
+                                        args.get(1).is_none_or(|&a| {
+                                            self.may_be_non_finite_strict_inner(a, budget)
+                                        }) || args.get(2).is_none_or(|&b| {
+                                            self.may_be_non_finite_strict_inner(b, budget)
+                                        }) || args.get(3).is_none_or(|&c| {
+                                            self.may_be_non_finite_strict_inner(c, budget)
+                                        })
+                                    }
+                                    _ => true,
+                                }
+                            }
+                            "dx.op.quadReadLaneAt.f32"
+                            | "dx.op.quadOp.f32"
+                            | "dx.op.waveReadLaneFirst.f32"
+                            | "dx.op.waveReadLaneAt.f32" => args
+                                .get(1)
+                                .is_none_or(|&a| self.may_be_non_finite_strict_inner(a, budget)),
+                            _ => true,
+                        }
+                    }
+                    _ => true,
+                }
+            }
+            _ => true,
+        }
+    }
+
     /// Instructions whose f32 binary ops must stay strictly IEEE-exact (no
     /// LLVM `fast` flags and no `FMad` contraction):
     /// - The full backward dataflow cone of every `storeOutput` /
@@ -1781,5 +1910,59 @@ mod tests {
         m.single_latches();
         let bytes = m.write();
         assert!(bytes.starts_with(b"BC\xC0\xDE"));
+    }
+
+    #[test]
+    fn may_be_non_finite_strict_propagates_and_stops_at_saturate() {
+        let mut m = Module::default();
+        let f32t = m.float();
+        let i32t = m.int(32);
+        let b0 = m.new_block();
+        let b1 = m.new_block();
+
+        let one = m.f32(1.0f32.to_bits());
+        let two = m.f32(2.0f32.to_bits());
+        let inf = m.f32(f32::INFINITY.to_bits());
+        let ptr_i = m.global("xi", i32t, 3);
+        let dyn_i = m.load(b0, ptr_i);
+
+        // Finite constants, integer->float casts, and float arithmetic over finite values
+        let from_u = m.cast(b0, Cast::UiToFp, dyn_i, f32t);
+        let fin_sum = m.bin(b0, Bin::Add, from_u, two);
+        assert!(!m.may_be_non_finite_strict(one));
+        assert!(!m.may_be_non_finite_strict(from_u));
+        assert!(!m.may_be_non_finite_strict(fin_sum));
+
+        // Direct non-finite sources (Inf constant, fdiv, dynamic bitcast) propagate transitively
+        assert!(m.may_be_non_finite_strict(inf));
+        let div = m.bin(b0, Bin::SDiv, one, from_u);
+        let div_mul = m.bin(b0, Bin::Mul, div, two);
+        let div_add = m.bin(b0, Bin::Add, div_mul, one);
+        assert!(m.may_be_non_finite_strict(div));
+        assert!(m.may_be_non_finite_strict(div_mul));
+        assert!(m.may_be_non_finite_strict(div_add));
+
+        let raw_bits = m.cast(b0, Cast::Bitcast, dyn_i, f32t);
+        assert!(m.may_be_non_finite_strict(raw_bits));
+
+        // Saturate (opcode 7) clamps NaN/Inf to [0, 1] and acts as a finiteness barrier
+        let unary_ty = m.func_ty(f32t, vec![i32t, f32t]);
+        let unary_fn = m.function("dx.op.unary.f32", unary_ty, Some(Attr::ReadNone), false);
+        let op_sat = m.i32(7);
+        let sat = m.call(b0, unary_fn, vec![op_sat, div_add]);
+        assert!(!m.may_be_non_finite_strict(sat));
+
+        // Incomplete loop-header phi (< 2 arms) conservatively returns true;
+        // once all arms are finite it returns false; if any arm is non-finite it returns true.
+        let p = m.phi(b1, f32t);
+        assert!(m.may_be_non_finite_strict(p));
+        m.set_phi(p, vec![(fin_sum, b0), (sat, b1)]);
+        assert!(!m.may_be_non_finite_strict(p));
+        m.set_phi(p, vec![(fin_sum, b0), (div_add, b1)]);
+        assert!(m.may_be_non_finite_strict(p));
+
+        // Self-referential cycle terminates cleanly and conservatively returns true
+        m.set_phi(p, vec![(fin_sum, b0), (p, b1)]);
+        assert!(m.may_be_non_finite_strict(p));
     }
 }
