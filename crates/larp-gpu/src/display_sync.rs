@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::Relaxed};
 use std::time::Duration;
 use windows::Win32::Graphics::Dxgi::{DXGI_PRESENT, DXGI_PRESENT_ALLOW_TEARING};
 
+pub(crate) mod refresh;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Mode {
@@ -24,7 +26,10 @@ static EXTRA: AtomicU32 = AtomicU32::new(0);
 static LAST_REPORT: AtomicU32 = AtomicU32::new(0);
 
 pub fn ask(mode: Mode) {
-    ASKED.store(mode as u8, Relaxed);
+    let previous = ASKED.swap(mode as u8, Relaxed);
+    if mode == Mode::Vrr && previous != mode as u8 {
+        crate::host::OUTPUT_CHANGED.store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
 fn requested() -> Mode {
@@ -51,25 +56,28 @@ pub(crate) fn vsync_requested() -> bool {
 
 /// Update only on creation, resize or a window/display change. No
 /// enumeration, driver calls or allocations in the frame clock.
-pub(crate) fn output(can_tear: bool, hz: u32) {
-    OUTPUT.store(if can_tear { hz.max(1) } else { 0 }, Relaxed);
+pub(crate) fn output(can_tear: bool, millihz: u32) {
+    OUTPUT.store(if can_tear { millihz.max(1) } else { 0 }, Relaxed);
 }
 
-// Leave room for timing jitter and fractional desktop modes (e.g. 59.94 Hz).
-fn ceiling(hz: u32) -> Option<u32> {
-    (24..=1000).contains(&hz).then(|| hz - 3)
+// Store millihertz so 60000/1001 Hz keeps its fraction through the
+// clock calculation. Reserve three frames per second for timing jitter.
+fn ceiling(millihz: u32) -> Option<u32> {
+    (23_976..=1_000_000)
+        .contains(&millihz)
+        .then(|| millihz - 3_000)
 }
 
-fn resolve(mode: Mode, can_tear: bool, hz: u32, vsync_blocked: bool) -> Mode {
+fn resolve(mode: Mode, can_tear: bool, millihz: u32, vsync_blocked: bool) -> Mode {
     match mode {
-        Mode::Vrr if !can_tear || ceiling(hz).is_none() => Mode::Default,
+        Mode::Vrr if !can_tear || ceiling(millihz).is_none() => Mode::Default,
         Mode::Tearing if !can_tear => Mode::Default,
         Mode::Vsync if vsync_blocked => Mode::Default,
         _ => mode,
     }
 }
 
-fn effective(mode: Mode, hz: u32) -> Mode {
+fn effective(mode: Mode, millihz: u32) -> Mode {
     let blocked = mode == Mode::Vsync
         && crate::streamline::active()
         && crate::dlssfg::dlss_wanted()
@@ -82,7 +90,7 @@ fn effective(mode: Mode, hz: u32) -> Mode {
             );
         }
     }
-    resolve(mode, hz != 0, hz, blocked)
+    resolve(mode, millihz != 0, millihz, blocked)
 }
 
 impl Mode {
@@ -97,6 +105,13 @@ impl Mode {
 
 pub(crate) fn present_params() -> (u32, DXGI_PRESENT) {
     effective(requested(), OUTPUT.load(Relaxed)).params()
+}
+
+pub(crate) fn paced_by_display() -> bool {
+    matches!(
+        effective(requested(), OUTPUT.load(Relaxed)),
+        Mode::Vrr | Mode::Vsync
+    )
 }
 
 /// A generator can remain configured while paused (menus, missing
@@ -120,8 +135,8 @@ fn report_budget(previous: &AtomicU32, extra: u32) -> u32 {
     extra.max(previous.swap(extra, Relaxed))
 }
 
-fn limited_interval(requested: Duration, fps: u32, multiplier: u32) -> Duration {
-    let ns = (1_000_000_000 * u64::from(multiplier)).div_ceil(u64::from(fps));
+fn limited_interval(requested: Duration, millihz: u32, multiplier: u32) -> Duration {
+    let ns = (1_000_000_000_000 * u64::from(multiplier)).div_ceil(u64::from(millihz));
     requested.max(Duration::from_nanos(ns))
 }
 
@@ -133,9 +148,9 @@ pub(crate) fn interval(title: Duration) -> Duration {
 
 fn paced(step: Duration, multiplier: u32) -> Duration {
     if requested() == Mode::Vrr
-        && let Some(fps) = ceiling(OUTPUT.load(Relaxed))
+        && let Some(cap) = ceiling(OUTPUT.load(Relaxed))
     {
-        return limited_interval(step, fps, multiplier);
+        return limited_interval(step, cap, multiplier);
     }
     step
 }
@@ -147,11 +162,15 @@ pub(crate) fn picture_step(estimate: Duration, pictures: u32) -> Duration {
     paced(estimate / pictures, 1)
 }
 
+fn rate(millihz: u32) -> f64 {
+    f64::from(millihz) / 1_000.0
+}
+
 pub(crate) fn panel_label() -> String {
-    let hz = OUTPUT.load(Relaxed);
+    let output = OUTPUT.load(Relaxed);
     let mode = requested();
-    match effective(mode, hz) {
-        Mode::Vrr => format!("VRR limit {} fps", ceiling(hz).unwrap()),
+    match effective(mode, output) {
+        Mode::Vrr => format!("VRR limit {} fps", rate(ceiling(output).unwrap())),
         Mode::Vsync => "VSync".into(),
         Mode::Tearing => "Tearing allowed".into(),
         Mode::Default if mode != Mode::Default => "No tearing (fallback)".into(),
@@ -162,21 +181,29 @@ pub(crate) fn panel_label() -> String {
 /// F10 describes the requested presentation path, never claims to know
 /// whether the monitor is actually varying its refresh.
 pub fn status() -> String {
-    let hz = OUTPUT.load(Relaxed);
+    let output = OUTPUT.load(Relaxed);
     let mode = requested();
-    match effective(mode, hz) {
+    match effective(mode, output) {
         Mode::Vrr => {
-            let fps = ceiling(hz).unwrap();
+            let hz = rate(output);
+            let fps = rate(ceiling(output).unwrap());
             let multiplier = EXTRA.load(Relaxed) + 1;
-            let base = f64::from(fps) / f64::from(multiplier);
-            format!("VRR requested, {hz} Hz, limit {base:.2} fps x {multiplier} = {fps} fps")
+            let limit = format!("VRR requested, {hz} Hz, limit {fps} fps");
+            if multiplier == 1 {
+                limit
+            } else {
+                let base = fps / f64::from(multiplier);
+                format!("{limit} ({multiplier}x, {base:.3} rendered)")
+            }
         }
         Mode::Vsync => "VSync, interval 1".into(),
         Mode::Tearing => "Tearing allowed, no VRR cap".into(),
         Mode::Default if mode == Mode::Vsync => {
             "VSync unavailable with DLSS-G, using no tearing".into()
         }
-        Mode::Default if mode == Mode::Vrr && hz != 0 => "Refresh unknown, using no tearing".into(),
+        Mode::Default if mode == Mode::Vrr && output != 0 => {
+            "Refresh unknown, using no tearing".into()
+        }
         Mode::Default if mode != Mode::Default => {
             "Unavailable on this output, using no tearing".into()
         }
@@ -191,7 +218,7 @@ mod tests {
     #[test]
     fn only_explicit_interval_zero_modes_may_tear() {
         for allow in [true, false] {
-            for hz in [0, 1, 60, 144, u32::MAX] {
+            for hz in [0, 1, 59_940, 144_000, u32::MAX] {
                 for blocked in [true, false] {
                     let params = |mode| resolve(mode, allow, hz, blocked).params();
                     let safe = (0, DXGI_PRESENT(0));
@@ -201,7 +228,7 @@ mod tests {
                     assert_eq!(params(Mode::Tearing), if allow { immediate } else { safe });
                     assert_eq!(
                         params(Mode::Vrr),
-                        if allow && matches!(hz, 60 | 144) {
+                        if allow && matches!(hz, 59_940 | 144_000) {
                             immediate
                         } else {
                             safe
@@ -225,21 +252,29 @@ mod tests {
     #[test]
     fn vrr_budget_counts_generated_frames_and_preserves_lower_caps() {
         let title = Duration::from_micros(16_667);
-        for (hz, fps) in [(60, 57), (120, 117), (144, 141), (240, 237)] {
+        for hz in [
+            23_976, 59_940, 60_000, 119_880, 120_000, 144_000, 239_760, 240_000,
+        ] {
+            let fps = hz - 3_000;
             assert_eq!(ceiling(hz), Some(fps));
             for multiplier in 1..=4 {
                 let step = limited_interval(title, fps, multiplier);
                 assert!(step >= title);
                 assert!(
-                    step.as_nanos() * u128::from(fps) >= 1_000_000_000 * u128::from(multiplier)
+                    step.as_nanos() * u128::from(fps) >= 1_000_000_000_000 * u128::from(multiplier)
                 );
-                if 60 * multiplier <= fps {
+                if 60_000 * multiplier <= fps {
                     assert_eq!(step, title);
+                } else {
+                    assert!(
+                        (step.as_nanos() - 1) * u128::from(fps)
+                            < 1_000_000_000_000 * u128::from(multiplier)
+                    );
                 }
             }
         }
         assert_eq!(
-            limited_interval(title, 117, 2),
+            limited_interval(title, 117_000, 2),
             Duration::from_nanos(17_094_018)
         );
     }
