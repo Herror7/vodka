@@ -1463,21 +1463,51 @@ fn ensure_feature(
     }) {
         return (slot.feature.clone(), false);
     }
-    // A refused request can coexist with a different, prewarmed SR
-    // feature. A cache hit on the refusal must leave that fallback intact.
-    if slot.refused == Some(request) {
-        return (None, false);
-    }
-    let feature = {
+    slot.replace_incompatible(request, || {
         let _held = lock();
-        make_feature(ngx, ctx, raw, request).map(Arc::new)
+        make_feature(ngx, ctx, raw, request)
+    })
+}
+
+impl<T> FeatureSlot<T> {
+    fn replace_incompatible(&mut self, request: FeatureRequest, create: impl FnOnce() -> Option<T>) -> (Option<Arc<T>>, bool) {
+        // A cached refusal must leave any prewarmed fallback intact.
+        if self.refused == Some(request) {
+            return (None, false);
+        }
+        // Retire the slot's share before allocating the replacement. The last
+        // drop takes the NGX lock, so it must run before create acquires it.
+        // Submitted lists retain their own shares until the GPU is done.
+        drop(self.feature.take());
+        self.feature = create().map(Arc::new);
+        self.refused = self.feature.is_none().then_some(request);
+        (self.feature.clone(), true)
+    }
+}
+
+#[test]
+fn replacing_a_feature_retires_only_the_slot_before_creation() {
+    let request = FeatureRequest {
+        render: [1280, 720], output: [1920, 1080], quality: 1, auto_exposure: true, packed: None,
     };
-    slot.refused = feature.is_none().then_some(request);
-    let old = std::mem::replace(&mut slot.feature, feature.clone());
-    // Dropping the last share calls NGX and takes its lock.
-    drop(slot);
-    drop(old);
-    (feature, true)
+    for in_flight in [false, true] {
+        let mut slot = FeatureSlot { feature: Some(Arc::new(1)), refused: None };
+        let old = Arc::downgrade(slot.feature.as_ref().unwrap());
+        let list = in_flight.then(|| slot.feature.clone().unwrap());
+        let (new, attempted) = slot.replace_incompatible(request, || {
+            assert_eq!(old.upgrade().is_some(), in_flight);
+            Some(2)
+        });
+        assert!(attempted && new.as_deref() == Some(&2));
+        drop(list);
+        assert!(old.upgrade().is_none());
+        let (failed, attempted) = slot.replace_incompatible(request, || None);
+        assert!(failed.is_none() && attempted);
+        slot.install_standby(&Some(Arc::new(3)));
+        let (_, attempted) = slot.replace_incompatible(request, || panic!("cached refusal"));
+        assert!(!attempted);
+        assert_eq!(slot.feature.as_deref(), Some(&3));
+    }
 }
 
 fn release_idle(slot: &Mutex<FeatureSlot>) -> bool {
