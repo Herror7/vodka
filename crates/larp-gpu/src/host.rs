@@ -12870,12 +12870,20 @@ impl HostList {
             depth.shape(),
             twin.plane.is_some(),
         );
+        let mut copy_sub = sub;
+        let mut record_sync = sync;
         if let Some(sync) = sync
             && self.gpu_work.load(Ordering::Relaxed) == GPU_TWIN_SYNCED
             && twin_versioning()
-            && self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()).covers(sync)
         {
-            return false;
+            let tracker = self.synced_twin.lock().unwrap_or_else(|e| e.into_inner());
+            if tracker.covers(sync) {
+                return false;
+            }
+            if let Some((union, strip)) = tracker.extend(sync) {
+                copy_sub = strip;
+                record_sync = Some(union);
+            }
         }
         self.note_gpu_work();
         self.holds_twin(twin);
@@ -12886,16 +12894,23 @@ impl HostList {
         }
         crate::cardzones::own(self, "layer: depth textures and their twins");
         self.own_use(&twin.colour, if colour { COPY_DEST } else { COPY_SOURCE });
-        let sub = if sync.is_some_and(|range| range.is_whole(depth.shape())) {
+        let sub = if record_sync.is_some_and(|range| range.is_whole(depth.shape())) {
             crate::barriers::WHOLE
         } else {
-            sub
+            copy_sub
         };
         let copied = record_twin_copy(&self.list, depth, twin, sub, colour);
         self.own_use(&twin.colour, UNORDERED_ACCESS);
-        if copied && sync.is_some() {
+        if copied && record_sync.is_some() {
             self.mark_dirty(DIRTY_SYNCED_TWIN);
+<<<<<<< ours
             self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()).record(sync);
+=======
+            self.synced_twin
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record(record_sync.expect("sync checked above"));
+>>>>>>> theirs
             self.gpu_work.store(GPU_TWIN_SYNCED, Ordering::Relaxed);
         }
         true
@@ -17826,6 +17841,35 @@ impl TwinSync {
             && next.slices[1] <= self.slices[1]
     }
 
+    /// Extend proof by one adjacent strip. Holes and L-shaped unions fall back
+    /// to the caller's original copy, which keeps the proof conservative.
+    fn extend(self, next: Self) -> Option<(Self, [u32; 6])> {
+        if self.depth != next.depth || self.colour != next.colour {
+            return None;
+        }
+        let mut union = self;
+        let mut strip = next;
+        let (old, new, span, needed) = if self.mips == next.mips {
+            (self.slices, next.slices, &mut union.slices, &mut strip.slices)
+        } else if self.slices == next.slices {
+            (self.mips, next.mips, &mut union.mips, &mut strip.mips)
+        } else {
+            return None;
+        };
+        if old[0] <= new[0] && new[0] <= old[1] && old[1] < new[1] {
+            span[1] = new[1];
+            needed[0] = old[1];
+        } else if new[0] < old[0] && old[0] <= new[1] && new[1] <= old[1] {
+            span[0] = new[0];
+            needed[1] = old[0];
+        } else {
+            return None;
+        }
+        let [m, end_m] = strip.mips;
+        let [s, end_s] = strip.slices;
+        Some((union, [m, end_m - m, s, end_s - s, 0, 1]))
+    }
+
     fn is_whole(self, [mips, slices, planes]: [u32; 3]) -> bool {
         planes == 1 && self.mips == [0, mips] && self.slices == [0, slices]
     }
@@ -17855,6 +17899,10 @@ impl TwinSyncTracker {
 
     fn covers(&self, next: TwinSync) -> bool {
         self.entries.iter().any(|entry| entry.covers(next))
+    }
+
+    fn extend(&self, next: TwinSync) -> Option<(TwinSync, [u32; 6])> {
+        self.entries.iter().find_map(|entry| entry.extend(next))
     }
 
     fn record(&mut self, entry: TwinSync) {
@@ -18092,6 +18140,18 @@ mod group_plan_tests {
         assert_eq!(tracker.entries.len(), TwinSyncTracker::CAP);
         assert!(!tracker.covers(TwinSync::for_copy(1, 100, crate::barriers::WHOLE, shape, false).unwrap()));
         assert!(tracker.covers(TwinSync::for_copy(3, 102, crate::barriers::WHOLE, shape, false).unwrap()));
+    }
+
+    #[test]
+    fn twin_tracker_extends_adjacent_strips_only() {
+        let shape = [2, 4, 1];
+        let first = TwinSync::for_copy(10, 20, [0, 2, 0, 2, 0, 1], shape, false).unwrap();
+        let next = TwinSync::for_copy(10, 20, [0, 2, 2, 2, 0, 1], shape, false).unwrap();
+        let (union, strip) = first.extend(next).unwrap();
+        assert_eq!(union.slices, [0, 4]);
+        assert_eq!(strip, [0, 2, 2, 2, 0, 1]);
+        let hole = TwinSync::for_copy(10, 20, [0, 2, 3, 1, 0, 1], shape, false).unwrap();
+        assert!(first.extend(hole).is_none());
     }
 }
 
