@@ -6449,9 +6449,11 @@ impl<'a> Lower<'a> {
             return self.s.m.bin(c, Bin::Mul, a, a);
         }
         let fast = super::shader_opt() & super::FAST_MUL_LEGACY != 0
-            && !self.has_class_check
-            && !self.s.m.may_be_non_finite(a, 3)
-            && !self.s.m.may_be_non_finite(b, 3);
+            && if self.has_class_check {
+                !self.s.m.may_be_non_finite_strict(a) && !self.s.m.may_be_non_finite_strict(b)
+            } else {
+                !self.s.m.may_be_non_finite(a, 3) && !self.s.m.may_be_non_finite(b, 3)
+            };
         legacy_product(&mut self.s.m, c, a, b, fast)
     }
 
