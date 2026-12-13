@@ -2200,6 +2200,23 @@ fn create(usage: HostUse) -> windows::core::Result<Host> {
         {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
             larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
+            if !std::env::var("LARP_AUTO_LANE_PAIRS").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false")) {
+                let enabled = larp_shader::emit::enable_auto_lane_pairs(
+                    on_wine(),
+                    o1.WaveOps.as_bool(),
+                    o1.WaveLaneCountMin,
+                    |hash, threads, stock_barriers, paired_barriers| {
+                        tracing::info!(
+                            hash = format_args!("{hash:016x}"),
+                            threads = format_args!("{}x{}x{}", threads[0], threads[1], threads[2]),
+                            stock_barriers,
+                            paired_barriers,
+                            "auto lane pairs: upgraded Wave64 compute shader to Wave32"
+                        );
+                    },
+                );
+                tracing::info!(enabled, "auto lane pairs: Wave32 pairing for barrier-emulated Wave64 compute shaders");
+            }
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())

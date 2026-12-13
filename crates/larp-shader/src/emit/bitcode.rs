@@ -756,6 +756,21 @@ impl Module {
         self.insts.len()
     }
 
+    /// Number of live `dx.op.barrier` calls in the module's blocks.
+    pub(crate) fn barrier_count(&self) -> u32 {
+        let mut count = 0u32;
+        for blk in &self.blocks {
+            for &id in &blk.body {
+                if let Op::Call(f, _) = &self.insts[id as usize].op
+                    && self.funcs[*f as usize].name == "dx.op.barrier"
+                {
+                    count = count.saturating_add(1);
+                }
+            }
+        }
+        count
+    }
+
     pub fn type_of(&self, v: V) -> Ty {
         match v {
             V::Global(i) => self.globals[i as usize].ptr,
