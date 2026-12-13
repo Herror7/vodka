@@ -1,4 +1,5 @@
-//! `LARP_HEAP_DIRECT=1` (opt-in, default off; LarpCity #5707, after Nipeno's
+//! `LARP_HEAP_DIRECT` (auto-on by default on hosts with `GPU_UPLOAD` heaps,
+//! `LARP_HEAP_DIRECT=0` disables; LarpCity #5707, after Nipeno's
 //! `RicerBoy/DropItLikeItsHot#289` design): the fed heap's card buffer in
 //! card memory the CPU maps (GPU_UPLOAD, `Shadow::fed_copy`), and an
 //! announcement written into it in place where that is as safe as the
@@ -59,17 +60,20 @@ use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Orderin
 /// size from address 0.
 const SPAN: usize = 64 << 10;
 
-/// `LARP_HEAP_DIRECT=1` (opt-in, default off): whether the fed heap is requested
-/// in CPU-mapped card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`). Hosts without GPU
-/// upload heaps fall back to the copy queue regardless. Read once.
+/// `LARP_HEAP_DIRECT` (auto-on by default when the host supports
+/// `D3D12_HEAP_TYPE_GPU_UPLOAD`, `LARP_HEAP_DIRECT=0` disables): whether the
+/// fed heap is requested in CPU-mapped card memory. Hosts without GPU upload
+/// heaps fall back to the copy queue regardless. Read once.
+fn parse_wanted(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
 pub(crate) fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_HEAP_DIRECT").is_ok_and(|v| {
-            let v = v.trim();
-            v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
-        })
-    })
+    *ON.get_or_init(|| parse_wanted(std::env::var("LARP_HEAP_DIRECT").ok().as_deref()))
 }
 
 /// Whether the fed heap may be made in CPU-mapped card memory: requires
