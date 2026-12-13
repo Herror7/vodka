@@ -15386,7 +15386,9 @@ fn sync_output(hwnd: HWND, width: u32, height: u32, flags: DXGI_SWAP_CHAIN_FLAG)
     let fits = unsafe {
         let handle = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         if GetMonitorInfoW(handle, &mut monitor.monitorInfo).as_bool() {
-            let _ = EnumDisplaySettingsW(PCWSTR(monitor.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode);
+            if !EnumDisplaySettingsW(PCWSTR(monitor.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode).as_bool() {
+                mode.dmDisplayFrequency = 0;
+            }
             let m = monitor.monitorInfo.rcMonitor;
             width <= m.right.saturating_sub(m.left).max(0) as u32
                 && height <= m.bottom.saturating_sub(m.top).max(0) as u32
@@ -16356,10 +16358,7 @@ impl Host {
                 if xefg {
                     crate::xefg::before_present();
                 }
-                let (sync_interval, flags) = crate::display_sync::present_params();
-                let present_t0 = std::time::Instant::now();
-                presented(p.swap_chain.Present(sync_interval, flags));
-                note_hitch_us(HITCH_PRESENT, present_t0.elapsed().as_micros() as u64);
+                let _ = present_swap_chain(&p.swap_chain);
                 if xefg {
                     crate::xefg::after_present();
                 }
@@ -16682,13 +16681,24 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
     }
 }
 
-/// The result of a swap chain's Present: one other than plain success is
-/// said once for each result, since a swap chain that shows nothing says
-/// why only there.
-pub(crate) fn presented(result: windows::core::HRESULT) {
+/// Both the title and the local generator submit here. Time the DXGI call
+/// alone, excluding XeLL sleep, logging and all other bookkeeping.
+pub(crate) fn present_swap_chain(chain: &IDXGISwapChain3) -> windows::core::HRESULT {
+    let (interval, flags) = crate::display_sync::present_params();
+    let full = crate::overlay::perf::full();
+    let start = (full || hitch_threshold_us() != 0).then(std::time::Instant::now);
+    // SAFETY: the caller owns the chain and has submitted its buffer.
+    let result = unsafe { chain.Present(interval, flags) };
+    if let Some(start) = start {
+        let us = start.elapsed().as_micros() as u64;
+        note_hitch_us(HITCH_PRESENT, us);
+        if full {
+            crate::overlay::perf::present_time(us);
+        }
+    }
     crate::overlay::perf::presented();
     if result.0 == 0 {
-        return;
+        return result;
     }
     static SAID: Mutex<Vec<i32>> = Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
@@ -16700,6 +16710,7 @@ pub(crate) fn presented(result: windows::core::HRESULT) {
             "swap chain: Present did not plainly succeed (said once per result)"
         );
     }
+    result
 }
 
 /// What a list notes as its last use of a texture for every use that
@@ -19057,7 +19068,7 @@ mod borderless_tests {
                 BufferCount: BUFFERS, SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 Flags: flags.0 as u32, ..Default::default()
             };
-            let chain = factory.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None)?;
+            let chain = factory.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?;
             for (width, height) in [(320, 180), (640, 360)] {
                 if width != desc.Width {
                     chain.ResizeBuffers(BUFFERS, width, height, desc.Format, flags)?;
@@ -19066,9 +19077,11 @@ mod borderless_tests {
                 for mode in [Mode::Default, Mode::Vrr, Mode::Vsync, Mode::Tearing] {
                     sync::ask(mode);
                     let (interval, present) = sync::present_params();
-                    let result = chain.Present(interval, present);
+                    let result = present_swap_chain(&chain);
                     eprintln!("{width}x{height} {} Present({interval}, {present:?}) {result:?}", sync::status());
                     result.ok()?;
+                    assert_eq!(result.0, 0);
+                    assert!(sync::panel_label().len() + "Sync ".len() <= 30);
                     assert_eq!(interval, u32::from(mode == Mode::Vsync));
                     assert_eq!(present == DXGI_PRESENT_ALLOW_TEARING, matches!(mode, Mode::Vrr | Mode::Tearing));
                 }
@@ -19082,18 +19095,34 @@ mod borderless_tests {
                     let r = desc.DesktopCoordinates;
                     SetWindowPos(hwnd, None, r.left, r.top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER)?;
                     sync_output(hwnd, 640, 360, flags);
-                    let (interval, present) = sync::present_params();
                     eprintln!("output {i} at ({}, {}) {}", r.left, r.top, sync::status());
-                    chain.Present(interval, present).ok()?;
+                    present_swap_chain(&chain).ok()?;
                 }
             }
             let title = std::time::Duration::from_micros(16_667);
             sync::output(true, 120);
             sync::generated(1);
             assert_eq!(sync::interval(title).as_nanos(), 17_094_018);
+            assert_eq!(sync::picture_step(title, 2).as_nanos(), 8_547_009);
+            sync::reported(1);
+            sync::reported(0);
+            assert_eq!(sync::interval(title).as_nanos(), 17_094_018);
+            sync::reported(0);
+            assert_eq!(sync::interval(title), title);
+            sync::reported(3);
+            assert_eq!(sync::interval(title).as_nanos(), 34_188_035);
+            sync::generated(0);
+            sync::reported(0);
+            assert_eq!(sync::interval(title), title);
+            sync::generated(1);
             sync::ask(Mode::Default);
             assert_eq!(sync::interval(title), title);
+            assert_eq!(sync::picture_step(title, 2), title / 2);
             sync::ask(Mode::Vrr);
+            sync::output(true, 0);
+            assert_eq!(sync::present_params(), (0, DXGI_PRESENT(0)));
+            assert_eq!(sync::interval(title), title);
+            assert_eq!(sync::panel_label(), "No tearing (fallback)");
             sync_output(hwnd, u32::MAX, u32::MAX, flags);
             assert_eq!(sync::present_params(), (0, DXGI_PRESENT(0)));
             assert_eq!(sync::interval(title), title);

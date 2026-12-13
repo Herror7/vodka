@@ -621,9 +621,12 @@ pub(crate) fn after_present() {
     let Some(api) = api() else { return };
     let mut status = PresentStatus::default();
     // SAFETY: live contexts and room for the answer.
-    unsafe {
+    let result = unsafe {
         (api.xell_marker)(r.xell, r.id, XELL_PRESENT_END);
-        (api.last_status)(r.fg, &mut status);
+        (api.last_status)(r.fg, &mut status)
+    };
+    if result < 0 {
+        status = PresentStatus::default();
     }
     r.id = r.id.wrapping_add(1);
     r.meter.presented(status.frames_presented);
@@ -639,7 +642,10 @@ pub(crate) fn after_present() {
         set_enabled(api, r, false);
         return;
     }
-    crate::display_sync::generated(status.frames_presented.saturating_sub(1));
+    if !r.enabled {
+        return;
+    }
+    crate::display_sync::reported(status.frames_presented.saturating_sub(1));
     if status.frames_presented > 1 {
         if GENERATED.fetch_add(u64::from(status.frames_presented - 1), Relaxed) == 0 {
             tracing::info!(shown = status.frames_presented, "XeSS frame generation: generating");
