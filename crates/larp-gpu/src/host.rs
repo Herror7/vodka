@@ -12903,14 +12903,10 @@ impl HostList {
         self.own_use(&twin.colour, UNORDERED_ACCESS);
         if copied && record_sync.is_some() {
             self.mark_dirty(DIRTY_SYNCED_TWIN);
-<<<<<<< ours
-            self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()).record(sync);
-=======
             self.synced_twin
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .record(record_sync.expect("sync checked above"));
->>>>>>> theirs
             self.gpu_work.store(GPU_TWIN_SYNCED, Ordering::Relaxed);
         }
         true
