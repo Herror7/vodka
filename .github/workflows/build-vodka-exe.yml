@@ -1,9 +1,10 @@
-name: Build vodka.exe (Frame Warp fix)
+name: Build vodka.exe (Custom Pack v0.7.0)
 
 on:
   push:
     branches:
       - fix/framewarp-rotation-only
+      - custom/pack-v0.7.0
   workflow_dispatch:
 
 permissions:
@@ -21,8 +22,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Run framewarp unit tests
-        run: cargo test --locked -p larp-gpu framewarp
+      - name: Run unit tests for merged patches
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo test --locked -p larp-formats
+          cargo test --locked --lib -p larp-gpu frame
+          cargo test --locked --lib -p larp-gpu display_sync
 
       - name: Build release vodka.exe (x86-64-v3, Fat LTO)
         env:
@@ -46,7 +51,7 @@ jobs:
       - name: Upload vodka.exe artifact
         uses: actions/upload-artifact@v4
         with:
-          name: vodka-exe-framewarp-fix
+          name: vodka-exe-custom-pack-v0.7.0
           path: |
             dist-patch/vodka.exe
             dist-patch/SHA256SUMS.txt
