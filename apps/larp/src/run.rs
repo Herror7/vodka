@@ -314,6 +314,7 @@ pub fn run(
     crate::hooks::turn_limit(&hash, image.base());
     crate::hooks::population(&hash, image.base());
     crate::hooks::aim_vignette(&hash, image.base());
+    crate::lod::install(image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     crate::weather::install(&hash, image.base());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;

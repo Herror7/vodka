@@ -9,6 +9,7 @@ mod copyback;
 mod first_person_fov;
 mod heap_events;
 mod hooks;
+mod lod;
 mod inspect;
 mod mips;
 mod mods;

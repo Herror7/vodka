@@ -80,6 +80,29 @@ pub enum Target {
     TrafficDensity,
     /// F9 performance overlay size relative to the monitor's text scale.
     PanelScale,
+    /// Instanced vegetation (trees, bushes, foliage, clutter) drawn as full models further out
+    /// (`apps/larp` `lod`): 0 off, else the multiplier of each batch's own distances.
+    TreeFix,
+    /// One of the layer's distance multipliers ([`Lod`]), applied as the title starts
+    /// (`apps/larp` `lod`): 1 the title's own.
+    Lod(Lod),
+}
+
+/// A distance the layer multiplies as the title starts ([`Target::Lod`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lod {
+    /// The switch distance of tree, palm and bush models (`lodDist` of their archetypes).
+    TreeModels,
+    /// `car.lod.distance.high` / `.low` of `visualsettings.dat`.
+    Vehicles,
+    /// `ped.lod.distance.*` and `pedincar.lod.distance.high` of `visualsettings.dat`.
+    Peds,
+    /// `lodlight.small/medium/large.range` of `visualsettings.dat`.
+    LodLights,
+    /// `imposter.trees.imposterDistScale` / `SLODDistanceScale` of `visualsettings.dat`.
+    TreeImposterDistance,
+    /// `imposter.trees.fadelength` / `SLODFadeLength` of `visualsettings.dat`.
+    TreeImposterFade,
 }
 
 impl Target {
@@ -105,6 +128,8 @@ impl Target {
             Target::DisplayMode => Some("borderless"),
             Target::Hdr => Some("off"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::PanelScale => Some("100%"),
+            Target::TreeFix => Some("off"),
+            Target::Lod(_) => Some("100%"),
         }
     }
 
@@ -130,7 +155,9 @@ impl Target {
             | Target::Hdr
             | Target::CrowdDensity
             | Target::TrafficDensity
-            | Target::PanelScale => false,
+            | Target::PanelScale
+            | Target::TreeFix
+            | Target::Lod(_) => false,
         }
     }
 }
@@ -351,6 +378,22 @@ const DENSITY_SCALE: &[Choice] = &[
     c("125%", 1.25),
     c("150%", 1.50),
 ];
+
+const TREE_FIX: &[Choice] = &[c("off", 0.0), c("150%", 1.5), c("200%", 2.0), c("300%", 3.0), c("400%", 4.0)];
+const LOD_SCALE: &[Choice] = &[c("100%", 1.0), c("150%", 1.5), c("200%", 2.0), c("300%", 3.0), c("400%", 4.0)];
+
+const fn lod(key: &'static str, label: &'static str, about: &'static str, which: Lod) -> Setting {
+    Setting {
+        key,
+        page: Page::Untested,
+        label,
+        about,
+        target: Target::Lod(which),
+        choices: LOD_SCALE,
+        when: When::Start("the title reads it once, as it starts"),
+        env: None,
+    }
+}
 
 const fn field(at: usize, kind: Kind) -> Target {
     Target::Field { at, kind }
@@ -646,6 +689,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_DRAW_SCALE"),
     },
     Setting {
+        key: "tree_fix",
+        page: Page::Picture,
+        label: "Tree fix",
+        about: "Game build 1.0.2.1. Trees, bushes and other instanced foliage are drawn as full models this many times further out, so they no longer fade in close or show as blurry stand-ins.",
+        target: Target::TreeFix,
+        choices: TREE_FIX,
+        when: When::Start("the title's code is hooked for it once, before it runs"),
+        env: Some("LARP_TREE_FIX"),
+    },
+    Setting {
         key: "crowd_density",
         page: Page::Picture,
         label: "Crowd density",
@@ -799,6 +852,12 @@ pub const SETTINGS: &[Setting] = &[
     untested("hair_gpu_memory_budget", "Hair memory budget", "Memory budget of hair on the card.", 0x51c, Kind::I32, QUALITY, When::Now),
     untested("hair_simulation_quality", "Hair simulation quality", "Quality of the hair simulation.", 0x520, Kind::I32, QUALITY, When::Now),
     untested("lod_scale", "Object detail distance", "Distance scale of object detail.", 0x524, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
+    lod("tree_model_distance", "Tree model distance", "Game build 1.0.2.1. Multiplies the switch distance of tree, palm and bush models (costs FPS).", Lod::TreeModels),
+    lod("vehicle_detail_distance", "Vehicle detail distance", "Multiplies how far vehicles keep their full-detail model (title: 80 / 160 m).", Lod::Vehicles),
+    lod("ped_detail_distance", "Pedestrian detail distance", "Multiplies how far people keep their full-detail model (title: 10 / 20 / 60 m).", Lod::Peds),
+    lod("distant_light_range", "Distant light range", "Multiplies how far distant lights (street lamps, windows) are drawn (title: 500 / 1500 / 3500 m).", Lod::LodLights),
+    lod("tree_imposter_distance", "Tree stand-in distance", "Multiplies the distance trees switch to their flat stand-ins and far models.", Lod::TreeImposterDistance),
+    lod("tree_imposter_fade", "Tree stand-in crossfade", "Multiplies the crossfade length between trees and their stand-ins (title: 10 / 25 m).", Lod::TreeImposterFade),
     untested("tex_lod_scale_global", "Texture distance, all", "Texture detail distance scale, all textures.", 0x528, Kind::F32, &[c("0.25", 0.25), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("1.5", 1.5), c("2", 2.0), c("4", 4.0)], When::Now),
     untested("tex_lod_scale_mat_high", "Texture distance, high mat.", "Texture detail distance scale, high-detail materials.", 0x52c, Kind::F32, &[c("0.0625", 0.0625), c("0.125", 0.125), c("0.1875", 0.1875), c("0.25", 0.25), c("0.375", 0.375), c("0.5", 0.5), c("1", 1.0)], When::Now),
     untested("tex_lod_scale_mat_med", "Texture distance, medium mat.", "Texture detail distance scale, medium-detail materials.", 0x530, Kind::F32, &[c("0.125", 0.125), c("0.25", 0.25), c("0.375", 0.375), c("0.5", 0.5), c("0.75", 0.75), c("1", 1.0), c("2", 2.0)], When::Now),
