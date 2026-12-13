@@ -85,6 +85,22 @@ static PITCH_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
 /// title's shared camera that is turned, the one everything that draws reads; the camera's own
 /// state, which the next frame's camera comes from, is not ([`draw_ahead`]).
 static AHEAD_BITS: AtomicU32 = AtomicU32::new(0.7f32.to_bits());
+
+/// Sets draw ahead from the settings (`frame_warp_ahead`): a part from 0 (off) to 2, or `None`
+/// for the build's own 0.7. `LARP_FRAME_WARP_AHEAD` wins over the file: the settings give its
+/// value here in the file's place.
+pub fn set_ahead(part: Option<f32>) {
+    let part = part.filter(|p| p.is_finite()).unwrap_or(0.7).clamp(0.0, 2.0);
+    AHEAD_BITS.store(part.to_bits(), Ordering::Relaxed);
+}
+
+/// `frame_warp_reach` in settings.ini and F10: the most the warp turns a frame (degrees, before
+/// the camera's and the frame rate's shares). 1.9 unless set.
+pub fn set_reach(degrees: Option<f32>) {
+    let degrees = degrees.filter(|d| d.is_finite()).unwrap_or(1.9).clamp(0.5, 15.0);
+    MAX_DEG_BITS.store(degrees.to_bits(), Ordering::Relaxed);
+}
+
 /// The most a frame is drawn ahead by, in warp limits (`LARP_FRAME_WARP_AHEAD_REACH`, 0 to 4;
 /// 1 unless set). Up to 1 the warp can always take the whole of it back when the input stops
 /// between the camera's turn and the warp, so the picture never runs past the input; above 1
@@ -429,6 +445,9 @@ pub(crate) struct AxisCalibrator {
     count: usize,
     next: usize,
     trust: i32,
+    /// The weight its scale is used at (0 to 1): what the trust gives, eased, so that trust won
+    /// and lost a frame at a time does not shake what is foretold.
+    eased: f64,
     min_delta: f64,
     max_delta: f64,
     min_abs_per_unit: f64,
@@ -443,6 +462,7 @@ impl AxisCalibrator {
             count: 0,
             next: 0,
             trust: 0,
+            eased: 0.0,
             min_delta,
             max_delta,
             min_abs_per_unit,
@@ -479,13 +499,19 @@ impl AxisCalibrator {
 
     fn weighted_scale(&self) -> f64 {
         if !self.known { return 0.0; }
-        let weight = (self.trust as f64 / TRUST_ON as f64).clamp(0.0, 1.0);
-        self.per_unit * weight * weight * (3.0 - 2.0 * weight)
+        self.per_unit * self.eased
     }
 
     /// Updates calibration from one observed frame transition (`delta` input units
     /// produced `angle` radians of camera rotation).
     pub(crate) fn measure(&mut self, delta: f64, angle: f64) {
+        self.judge(delta, angle);
+        let weight = (self.trust as f64 / TRUST_ON as f64).clamp(0.0, 1.0);
+        let weight = weight * weight * (3.0 - 2.0 * weight);
+        self.eased += (weight - self.eased) * if weight < self.eased { 0.5 } else { 0.35 };
+    }
+
+    fn judge(&mut self, delta: f64, angle: f64) {
         if delta.abs() < 1e-9 {
             // Camera turned on its own (cutscene, auto-center, vehicle, smoothing tail).
             if angle.abs() > 0.01 {
@@ -555,9 +581,15 @@ struct PoseTracker {
     /// Online calibrators for raw mouse counts (yaw from dx, pitch from dy).
     mouse_yaw: AxisCalibrator,
     mouse_pitch: AxisCalibrator,
-    /// Online calibrators for integrated stick units (`sx*dt`, `sy*dt`).
-    stick_yaw: AxisCalibrator,
-    stick_pitch: AxisCalibrator,
+    /// The title's own camera's turn a second (radians, right and up), smoothed the more the
+    /// slower it turns, and when it was last measured. The stick's turn is foretold from it: the
+    /// title eases and speeds up its stick camera in ways no fixed scale of the stick follows.
+    cam_rate: [f64; 2],
+    cam_rate_ns: u64,
+    /// The time between frames, smoothed (seconds, 0 before the first).
+    frame_s: f64,
+    /// The stick's shaped deflection over the last frame, its mean (right and up).
+    stick_mean: [f64; 2],
     /// Previous real rendered camera & its consumed input snapshot.
     prev_view: Option<View>,
     prev_consumed: Option<ConsumedInput>,
@@ -615,8 +647,10 @@ impl PoseTracker {
             stick_ry: 0.0,
             mouse_yaw: AxisCalibrator::new(6.0, 4000.0, 2e-5),
             mouse_pitch: AxisCalibrator::new(6.0, 4000.0, 2e-5),
-            stick_yaw: AxisCalibrator::new(0.004, 1.0, 0.25),
-            stick_pitch: AxisCalibrator::new(0.004, 1.0, 0.25),
+            cam_rate: [0.0; 2],
+            cam_rate_ns: 0,
+            frame_s: 0.0,
+            stick_mean: [0.0; 2],
             prev_view: None,
             prev_consumed: None,
             ahead: VecDeque::with_capacity(AHEAD_KEPT),
@@ -632,28 +666,75 @@ impl PoseTracker {
     }
 
     /// The turn a second (radians, right and up) the title's camera is making from the mouse
-    /// or the stick as they are now, by what the calibrators know. Zero while they know nothing.
+    /// or the stick as they are now. Zero while nothing is known of it.
     fn turn_rate(&self, now: u64) -> [f64; 2] {
-        // The mouse: its counts over its last reports.
-        let recent: Vec<&MouseSample> = self.mouse_history.iter().rev()
-            .take_while(|s| now.saturating_sub(s.ts_ns) < 40_000_000).collect();
-        if let (Some(last), Some(first)) = (recent.first(), recent.last())
-            && now.saturating_sub(last.ts_ns) < 12_000_000
-            && last.ts_ns.saturating_sub(first.ts_ns) >= 8_000_000
-        {
-            let seconds = (last.ts_ns - first.ts_ns) as f64 * 1e-9;
-            let counts = [(last.x - first.x) as f64, (last.y - first.y) as f64];
-            if counts != [0.0; 2] {
-                return [self.mouse_yaw.weighted_scale() * counts[0] / seconds,
-                        self.mouse_pitch.weighted_scale() * counts[1] / seconds];
+        match self.mouse_rate(now) {
+            Some(rate) => {
+                let part = slow_fade(rate[0].hypot(rate[1]));
+                rate.map(|r| r * part)
+            }
+            None => self.stick_rate(now),
+        }
+    }
+
+    /// The mouse's turn a second by its last reports: over as many of them as make sixteen
+    /// counts, back to 150 ms, so that a slow pan (a count every few milliseconds) reads as
+    /// evenly as a fast one. `None` once its reports have stopped.
+    fn mouse_rate(&self, now: u64) -> Option<[f64; 2]> {
+        let last = self.mouse_history.back()?;
+        let gap = now.saturating_sub(last.ts_ns);
+        if gap >= 80_000_000 {
+            return None;
+        }
+        let mut first = last;
+        let mut reports = 0u64;
+        for s in self.mouse_history.iter().rev().skip(1) {
+            let span = last.ts_ns.saturating_sub(s.ts_ns);
+            if span > 150_000_000 {
+                break;
+            }
+            first = s;
+            reports += 1;
+            let travel = ((last.x - s.x) as f64).hypot((last.y - s.y) as f64);
+            if travel >= 16.0 && span >= 8_000_000 {
+                break;
             }
         }
-        if self.stick_last_ts_ns == 0 || now.saturating_sub(self.stick_last_ts_ns) >= 50_000_000 {
+        let span = last.ts_ns.saturating_sub(first.ts_ns);
+        if reports == 0 || span < 8_000_000 {
+            return None;
+        }
+        // Stopped: nothing for three of the times between its reports.
+        if gap > (3 * span / reports).max(12_000_000) {
+            return None;
+        }
+        let counts = [(last.x - first.x) as f64, (last.y - first.y) as f64];
+        if counts == [0.0; 2] {
+            return None;
+        }
+        let seconds = span.max(now.saturating_sub(first.ts_ns).saturating_sub(2_000_000)) as f64 * 1e-9;
+        Some([self.mouse_yaw.weighted_scale() * counts[0] / seconds,
+              self.mouse_pitch.weighted_scale() * counts[1] / seconds])
+    }
+
+    /// The stick's turn a second: the title's own camera's, as it was last seen to turn, by how
+    /// the stick is held now against how it was held over that frame (an axis let go or pushed
+    /// the other way foretells nothing; one pushed further, a little more).
+    fn stick_rate(&self, now: u64) -> [f64; 2] {
+        if self.stick_last_ts_ns == 0 || now.saturating_sub(self.stick_last_ts_ns) >= 50_000_000
+            || self.cam_rate_ns == 0 || now.saturating_sub(self.cam_rate_ns) >= 150_000_000
+        {
             return [0.0; 2];
         }
         let (sx, sy) = stick_curve(self.stick_rx, self.stick_ry);
+        let held = |now: f64, mean: f64| {
+            if mean.abs() < 0.02 || now * mean <= 0.0 { 0.0 } else { (now / mean).min(1.25) }
+        };
         let pitch = f32::from_bits(PITCH_BITS.load(Ordering::Relaxed)) as f64;
-        [self.stick_yaw.weighted_scale() * sx, self.stick_pitch.weighted_scale() * sy * pitch]
+        let rate = [self.cam_rate[0] * held(sx, self.stick_mean[0]),
+                    self.cam_rate[1] * held(sy, self.stick_mean[1]) * pitch];
+        let part = slow_fade(rate[0].hypot(rate[1]));
+        rate.map(|r| r * part)
     }
 
     /// The title's own camera for a frame's view, and the turn the frame was drawn ahead by:
@@ -790,7 +871,10 @@ impl PoseTracker {
             self.orbit = Orbit::default();
             self.correction = [0.0; 2];
             self.lead = [0.0; 2];
-            for a in [&mut self.mouse_yaw, &mut self.mouse_pitch, &mut self.stick_yaw, &mut self.stick_pitch] {
+            self.cam_rate = [0.0; 2];
+            self.cam_rate_ns = 0;
+            self.stick_mean = [0.0; 2];
+            for a in [&mut self.mouse_yaw, &mut self.mouse_pitch] {
                 a.reset();
             }
             return Prediction::default();
@@ -803,10 +887,21 @@ impl PoseTracker {
             self.mouse_yaw.observe_mouse(mouse[0], yaw, c.scale[0], p.scale[0]);
             self.mouse_pitch.observe_mouse(mouse[1], pitch, c.scale[1], p.scale[1]);
         }
-        if mouse == [0.0; 2] {
-            self.stick_yaw.measure(stick[0], yaw);
-            self.stick_pitch.measure(stick[1], pitch);
+        // The title's own turn a second. A slow pan is smoothed over about a quarter of a second
+        // and a fast turn over about a frame: foretelling from a rate doubles its unevenness, and
+        // a slow pan's is all there is to see while a fast turn's start and stop must be followed.
+        let seconds = dt as f64 * 1e-9;
+        self.frame_s = if self.frame_s == 0.0 { seconds } else { self.frame_s + (seconds - self.frame_s) * 0.1 };
+        let seen = [yaw / self.frame_s, pitch / self.frame_s];
+        let fresh = self.cam_rate_ns != 0 && now.saturating_sub(self.cam_rate_ns) < 150_000_000;
+        let speed = seen[0].hypot(seen[1]).max(self.cam_rate[0].hypot(self.cam_rate[1])).to_degrees();
+        let quick = ((speed - 4.0) / 36.0).clamp(0.0, 1.0);
+        let follow = if fresh { 1.0 - (-seconds / (0.27 - 0.233 * quick)).exp() } else { 1.0 };
+        for i in 0..2 {
+            self.cam_rate[i] += (seen[i] - self.cam_rate[i]) * follow;
         }
+        self.cam_rate_ns = now;
+        self.stick_mean = [stick[0] / seconds, stick[1] / seconds];
         let input_turn = mouse != [0.0; 2] || stick != [0.0; 2];
         if !c.first && !c.vehicle {
             self.orbit.observe(&v, view, input_turn);
@@ -835,22 +930,50 @@ impl PoseTracker {
         }
         let use_mouse = remaining != [0.0; 2] || (pad == [0.0; 2]
             && (mouse != [0.0; 2] || (stick == [0.0; 2] && b.mouse_ts >= b.stick_ts)));
-        let (axes, units, ts) = if use_mouse {
-            ([&self.mouse_yaw, &self.mouse_pitch], remaining, b.mouse_ts)
-        } else {
-            ([&self.stick_yaw, &self.stick_pitch], pad, b.stick_ts)
-        };
+        let ts = if use_mouse { b.mouse_ts } else { b.stick_ts };
+        // The warp runs a few milliseconds sooner or later after the frame's input from one
+        // frame to the next, while frames are shown at an even pace: the turn foretold is that
+        // of an even time, with draw ahead and without.
+        let consumed = if use_mouse { c.mouse_ts } else { c.stick_ts };
+        let span = now.saturating_sub(consumed) as f64 * 1e-9;
+        let mut even = 1.0;
+        if consumed > 0 && span > 0.002 && span < 0.1 {
+            self.span = if self.span == 0.0 { span } else { self.span + (span - self.span) * 0.08 };
+            even = (self.span / span).clamp(0.6, 1.6);
+        }
         let mut raw = [lx, ly];
         if ts > 0 && now.saturating_sub(ts) < 100_000_000 {
-            let pitch = if use_mouse { 1.0 } else { f32::from_bits(PITCH_BITS.load(Ordering::Relaxed)) as f64 };
-            let part = [1.0, pitch];
+            // The even time from the input this is foretold from (the frame's, or a newer
+            // frame's) to the warp.
+            let whole = if self.span > 0.0 { self.span } else { span.min(0.1) };
+            let reach = if span > 0.0 {
+                whole * (now.saturating_sub(ts) as f64 * 1e-9 / span).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let turn = if use_mouse {
+                // Many counts are the turn itself. A few are one count more or less from frame
+                // to frame, which on a slow pan is a large part of the camera's own step: there
+                // the turn is the mouse's rate over the even time.
+                let rate = self.mouse_rate(now).unwrap_or([0.0; 2]);
+                let exact = ((remaining[0].hypot(remaining[1]) - 2.0) / 6.0).clamp(0.0, 1.0);
+                let scale = [self.mouse_yaw.weighted_scale(), self.mouse_pitch.weighted_scale()];
+                let turn: [f64; 2] = std::array::from_fn(|i| {
+                    exact * scale[i] * remaining[i] * even + (1.0 - exact) * rate[i] * reach
+                });
+                let part = if reach > 0.0 { slow_fade(turn[0].hypot(turn[1]) / reach) } else { 1.0 };
+                turn.map(|t| t * part)
+            } else if pad != [0.0; 2] {
+                self.stick_rate(now).map(|r| r * reach)
+            } else {
+                [0.0; 2]
+            };
             for i in 0..2 {
-                raw[i] += axes[i].weighted_scale() * units[i] * part[i];
+                raw[i] += turn[i];
             }
         }
         // Reduce the spatial budget at longer native frame intervals. Smooth
         // changes to the correction, never the underlying rendered camera.
-        let seconds = dt as f64 * 1e-9;
         let response = if c.first { 0.006 } else if c.vehicle { 0.022 } else { 0.013 };
         let alpha = 1.0 - (-seconds / response).exp();
         let time_gain = (0.0167 / seconds).clamp(0.45, 1.0);
@@ -860,18 +983,6 @@ impl PoseTracker {
         let limit = (f32::from_bits(MAX_DEG_BITS.load(Ordering::Relaxed)) as f64).to_radians()
             * profile * self.budget * zoom;
         let ahead_on = f32::from_bits(AHEAD_BITS.load(Ordering::Relaxed)) > 0.0;
-        if ahead_on {
-            // The warp runs a few milliseconds sooner or later after the frame's input from one
-            // frame to the next, while frames are shown at an even pace: the turn foretold is
-            // that of an even time.
-            let consumed = if use_mouse { c.mouse_ts } else { c.stick_ts };
-            let span = now.saturating_sub(consumed) as f64 * 1e-9;
-            if consumed > 0 && span > 0.002 && span < 0.1 {
-                self.span = if self.span == 0.0 { span } else { self.span + (span - self.span) * 0.08 };
-                let even = (self.span / span).clamp(0.6, 1.6);
-                raw = raw.map(|r| r * even);
-            }
-        }
         let goal = radial_clamp([raw[0] - ahead[0], raw[1] - ahead[1]], limit);
         self.limit = limit;
         if ahead_on {
@@ -913,8 +1024,9 @@ impl PoseTracker {
             self.correction = self.correction.map(|x| x * limit / mag);
         }
         self.lead = [ahead[0] + self.correction[0], ahead[1] + self.correction[1]];
-        let trusted = newer.is_some() || [&self.mouse_yaw, &self.mouse_pitch, &self.stick_yaw, &self.stick_pitch]
-            .iter().any(|a| a.weighted_scale() != 0.0);
+        // The stick needs no calibration. The mouse does, until its scale is known and held.
+        let trusted = newer.is_some() || !use_mouse
+            || [&self.mouse_yaw, &self.mouse_pitch].iter().any(|a| a.known && a.eased > 0.05);
         Prediction { turn: self.correction, radius: self.orbit.effective(), trusted,
             age_ms: if ts == 0 { 0.0 } else { (now.saturating_sub(ts) as f64 * 1e-6).min(100.0) },
             observed, error, raw, newer: newer.is_some() }
@@ -1051,6 +1163,13 @@ fn take_back(old: f64, moved: f64) -> f64 {
         return (0.5 * with).max(creep);
     }
     (0.1 * with).max((0.35 * old.abs()).min(with)).max(creep)
+}
+
+/// The part of a foretold turn that is made, by its speed (radians a second): none under a
+/// degree a second, all of it from four. A lead that small cannot be seen, and its unevenness can.
+fn slow_fade(speed: f64) -> f64 {
+    let t = ((speed.to_degrees() - 1.0) / 3.0).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 #[derive(Default)]

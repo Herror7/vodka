@@ -36,6 +36,11 @@ pub enum Target {
     /// Native experimental Frame Warp & Async Reprojection (`larp_gpu::framewarp`):
     /// 0 off (default), 1 auto (NVIDIA Reflex 2 / Native), 2 nvidia, 3 native, 4 async.
     FrameWarp,
+    /// Frame Warp's draw ahead (`larp_gpu::framewarp::set_ahead`): the part of the turn foretold
+    /// that each frame is drawn ahead by, 0 (off) to 2.
+    FrameWarpAhead,
+    /// The most the warp turns a frame, in degrees (`frame_warp_reach`).
+    FrameWarpReach,
     /// What answers the title's upscaler (`larp_gpu::dlss`): 0 the
     /// title's own, 1 DLSS, 2 FSR.
     Upscaler,
@@ -96,6 +101,8 @@ impl Target {
             Target::Sharpener => Some("rcas"),
             Target::Reflex => Some("on"),
             Target::FrameWarp => Some("off"),
+            Target::FrameWarpAhead => Some("0.7"),
+            Target::FrameWarpReach => Some("1.9"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
@@ -116,6 +123,8 @@ impl Target {
             Target::UpscalerScale
             | Target::Reflex
             | Target::FrameWarp
+            | Target::FrameWarpAhead
+            | Target::FrameWarpReach
             | Target::Upscaler
             | Target::Sharpening
             | Target::Sharpener
@@ -279,9 +288,10 @@ pub struct Setting {
 }
 
 impl Setting {
-    /// Parsed and preserved in settings.ini, never listed by either settings UI.
+    /// Parsed and preserved in settings.ini, never listed by either settings UI. None is now:
+    /// Reflex 2 Frame Warp was, and is listed in F10 with its other settings.
     pub const fn ini_only(&self) -> bool {
-        matches!(self.target, Target::FrameWarp)
+        false
     }
 
 
@@ -513,9 +523,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
-        about: "Pictures generated between the title's frames: one, two or three to each (2x to 4x; FSR is 2x; XeSS is 2x on NVIDIA/AMD and up to 4x on Intel Arc). Needs DLSS, FSR or XeSS upscaling.",
+        about: "Pictures generated between the title's frames: one to five to each (2x to 6x; DLSS is held to what the driver gives; FSR is 2x; XeSS is 2x on NVIDIA/AMD and up to 4x on Intel Arc). Needs DLSS, FSR or XeSS upscaling.",
         target: Target::FrameGeneration,
-        choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0)],
+        choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0), c("5x", 4.0), c("6x", 5.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATION"),
     },
@@ -543,11 +553,31 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_warp",
         page: Page::Picture,
         label: "Reflex 2 Frame Warp (Experimental)",
-        about: "Experimental NVIDIA Reflex 2 Frame Warp (requires nvngx_latewarp.dll in dlss/ or streamline/). Warps each HUDless 3D frame to your latest camera aim right before display while keeping the HUD unwarped. Best in 1st-person at high FPS without Frame Gen. Off by default.",
+        about: "Experimental NVIDIA Reflex 2 Frame Warp (requires nvngx_latewarp.dll in dlss/ or streamline/, RTX cards). Warps each HUDless 3D frame to your latest camera aim right before display while keeping the HUD unwarped. Works with frame generation. Off by default.",
         target: Target::FrameWarp,
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
         env: None,
+    },
+    Setting {
+        key: "frame_warp_ahead",
+        page: Page::Picture,
+        label: "Frame Warp draw ahead (Experimental)",
+        about: "With Reflex 2 Frame Warp on, each frame is drawn with the camera already turned towards where your input will be when the frame is shown, so the warp has less to make up. Higher is a stronger lead; off leaves the warp alone. 0.7 unless set.",
+        target: Target::FrameWarpAhead,
+        choices: &[c("off", 0.0), c("0.4", 0.4), c("0.7", 0.7), c("1.0", 1.0), c("1.5", 1.5), c("2.0", 2.0)],
+        when: When::Now,
+        env: Some("LARP_FRAME_WARP_AHEAD"),
+    },
+    Setting {
+        key: "frame_warp_reach",
+        page: Page::Picture,
+        label: "Frame Warp reach (Experimental)",
+        about: "The most Reflex 2 Frame Warp turns a frame, in degrees (less in third person, in vehicles and at low frame rates). Higher follows fast turns further and smears more at the screen's edges. 1.9 unless set.",
+        target: Target::FrameWarpReach,
+        choices: &[c("1.0", 1.0), c("1.5", 1.5), c("1.9", 1.9), c("2.5", 2.5), c("3.0", 3.0), c("4.0", 4.0)],
+        when: When::Now,
+        env: Some("LARP_FRAME_WARP_MAX_DEG"),
     },
     Setting {
         key: "texture_detail",
