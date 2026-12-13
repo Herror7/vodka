@@ -2140,6 +2140,20 @@ pub(crate) fn before_resize() {
     p.wait();
 }
 
+/// After a late wake or blocking Present, several slots may already have
+/// passed. Under display pacing only the newest due image is useful.
+/// Always keep the title's own picture, even if it is late.
+fn skip_expired(waiting: &mut VecDeque<(Instant, Shown)>, now: Instant) -> u64 {
+    let mut skipped = 0;
+    while matches!(waiting.front(), Some((_, Shown::Generated(_))))
+        && waiting.get(1).is_some_and(|(at, _)| *at <= now)
+    {
+        waiting.pop_front();
+        skipped += 1;
+    }
+    skipped
+}
+
 /// The thread that shows the pictures that wait, each at its time.
 fn pacer() {
     crate::host::frame_thread();
@@ -2154,9 +2168,14 @@ fn pacer() {
                 if at > now {
                     WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0
                 } else {
-                    if let Some(p) = presenting.as_mut()
-                        && let Some((_, shown)) = p.waiting.pop_front()
-                    {
+                    if let Some(p) = presenting.as_mut() {
+                        if p.waiting.len() > 1 && crate::display_sync::paced_by_display() {
+                            let skipped = skip_expired(&mut p.waiting, now);
+                            if skipped != 0 {
+                                DROPPED.fetch_add(skipped, Relaxed);
+                            }
+                        }
+                        let Some((_, shown)) = p.waiting.pop_front() else { continue };
                         let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
                         p.show(host, shown);
                     }
@@ -2213,6 +2232,22 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::{Arc, AtomicBool, COPY_SLOTS, CopySlot, continuous_interval, copy_slot, dlss_status, recent_presents};
+
+    #[test]
+    fn late_pacer_keeps_the_latest_due_picture_and_never_skips_the_real_one() {
+        use super::{Duration, Instant, Shown::{Generated, Kept}, VecDeque, skip_expired};
+        let start = Instant::now();
+        let at = |us| start + Duration::from_micros(us);
+        let pictures = [(at(4000), Generated(1)), (at(8000), Generated(2)), (at(12000), Kept)];
+        for (wake, skipped) in [(4000, 0), (7999, 0), (8000, 1), (11999, 1), (12000, 2), (50000, 2)] {
+            let mut queue = VecDeque::from(pictures);
+            assert_eq!(skip_expired(&mut queue, at(wake)), skipped);
+            assert!(queue.iter().copied().eq(pictures[skipped as usize..].iter().copied()));
+        }
+        let mut queue = VecDeque::from([(at(4000), Kept), (at(8000), Generated(1))]);
+        assert_eq!(skip_expired(&mut queue, at(10000)), 0);
+        assert_eq!(queue.len(), 2);
+    }
 
     #[test]
     fn dlss_status_separates_configured_and_reported_frames() {
