@@ -44,6 +44,16 @@ To watch the opening videos, turn off **Settings → Game & Paths → Skip Intro
 
 **Go back to an older version** in **Settings → Game & Paths → Previous versions**. Select an eligible stable release from v0.4.15 onward, then confirm **Install and restart**. This changes the VODKA launcher and runtime together. Game files, saves and caches stay in place. Older launchers may ignore newer settings, so keep a copy of custom settings and shaders. Use **Check updates** to return to the latest release.
 
+### FreeSync and G-SYNC
+
+Choose **Settings → Graphics → Display sync** in the launcher or **F10 → Picture → Display sync** while playing. Both save `display_sync` in `settings.ini`. The default presents at interval zero without requesting tearing. **VSync** requests interval one. **Allow tearing** keeps the old uncapped presentation path for players who want it. Previous launcher VSync selections carry over. The old Allow tearing checkbox was on by default, so upgrading does not automatically select VRR or tearing.
+
+Enable FreeSync or G-SYNC on your monitor and in the driver for the window mode you use. Select **VRR (FreeSync / G-SYNC)**. VODKA uses [DXGI variable refresh](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/variable-refresh-rate-displays) and targets 3 FPS below the current desktop refresh rate, including generated frames. At 120 Hz with 2× generation, that gives up to 58.5 rendered FPS and 117 displayed FPS. A lower game cap still applies. Check the F10 status for the target and the monitor or driver indicator to confirm VRR is working.
+
+DXGI requires permission to tear for VRR. If the driver or display has VRR disabled, or FPS leaves the monitor's VRR range, you may still see tearing. Reset **Display sync** to return to the default. VODKA falls back to that default if the DXGI flags are unavailable, the output is larger than the monitor or the refresh rate is unknown.
+
+For direct launches, `LARP_DISPLAY_SYNC=vrr`, `vsync` or `tearing` overrides the file. `LARP_VSYNC=1` still forces VSync and `LARP_NO_TEARING=1` blocks both VRR and tearing.
+
 ### First-person camera
 
 First-person FOV requires the supported 1.0.2.1 game executable. Open **Settings → Graphics → First-person FOV** or use **F10 → Picture** in the game. Select **Default** to keep the original camera, or choose 70° to 120°. The number is the base horizontal angle on a 16:9 screen. Zoom and camera effects can change the visible angle. **F7** switches camera mode on supported builds.
