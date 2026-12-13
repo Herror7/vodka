@@ -58,24 +58,27 @@ static MODE: AtomicU8 = AtomicU8::new(Mode::Off as u8);
 static ENV_INIT: OnceLock<()> = OnceLock::new();
 
 /// Tunables (initialized once from `LARP_FRAME_WARP_*`, live-updatable).
-static WITH_FG: AtomicBool = AtomicBool::new(false);
+/// On unless `LARP_FRAME_WARP_WITH_FG` says otherwise: a launcher that never receives the
+/// variable would leave the warp unrecorded under frame generation, and the status at
+/// "calibrating camera..." for good.
+static WITH_FG: AtomicBool = AtomicBool::new(true);
 /// Default 1.9 deg keeps `nvngx_latewarp.dll` on its clean single-pass gather kernel (<2.0 deg).
 static MAX_DEG_BITS: AtomicU32 = AtomicU32::new(1.9f32.to_bits());
 static INPUT_DELAY_MS_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
-/// How much of the inferred orbit the warp follows (`LARP_FRAME_WARP_ORBIT`, 0 to 1; 1 unless set).
+/// How much of the inferred orbit the warp follows (`LARP_FRAME_WARP_ORBIT`, 0 to 1; 0 unless set).
 /// At 1 the eye is moved around the pivot as it turns, which uncovers a strip beside every near
 /// thing (the character first of all) that the runtime has no picture for: it leaves the old
 /// pixels there behind a dotted fade. At 0 the warp only turns: no pixel depends on its depth,
 /// nothing is uncovered inside the picture, and the character leans with the turn by at most
 /// the warp's angle until the next frame of the title's.
-static ORBIT_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+static ORBIT_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
 /// How much of the up and down turn foretold from the stick the warp makes
-/// (`LARP_FRAME_WARP_PITCH`, 0 to 1; 1 unless set; the mouse's is made whole). A stick pushed sideways is rarely level, and a
+/// (`LARP_FRAME_WARP_PITCH`, 0 to 1; 0 unless set; the mouse's is made whole). A stick pushed sideways is rarely level, and a
 /// third-person camera that levels itself does not follow what is left of it: the warp then
 /// pushes the picture up or down by a turn the title never makes, and a band at the top or the
 /// bottom of the screen has no picture. The up and down turn of a newer view of the title's own
 /// is not what this scales.
-static PITCH_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+static PITCH_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
 
 /// Lock states:
 /// - `BLOCK_LOCKED`: set by `mouselook` when `LookInputBlock` locks camera look (cutscenes/minigames).
@@ -142,6 +145,12 @@ pub fn init_from_env() {
             PITCH_BITS.store(part.to_bits(), Ordering::Relaxed);
             tracing::info!(part, "frame warp: the part of the stick's foretold up and down turn the warp makes (LARP_FRAME_WARP_PITCH)");
         }
+        tracing::info!(
+            with_fg = WITH_FG.load(Ordering::Relaxed),
+            orbit = f32::from_bits(ORBIT_BITS.load(Ordering::Relaxed)),
+            pitch = f32::from_bits(PITCH_BITS.load(Ordering::Relaxed)),
+            "frame warp: settings in use"
+        );
     });
 }
 
