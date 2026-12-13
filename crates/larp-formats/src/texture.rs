@@ -2072,6 +2072,45 @@ mod tests {
     }
 
     #[test]
+    fn bc5_cloud_slabs_keep_mip_zero_separate_from_the_smaller_levels() {
+        let d = desc(Dimension::Tex3d, [128, 128, 128], 8, 16, 4, Swizzle::SW_4KB_S);
+        let layout = Layout::new(&d).unwrap();
+        // A slab contains eight planes of 32x32 BC5 blocks at mip 0.
+        // The tail and levels 2 and 1 precede them (1 + 2 + 8 pages).
+        let mut source = vec![0xcd; 16 * 0x2b000];
+        for (index, slab) in source.chunks_exact_mut(0x2b000).enumerate() {
+            slab[0xb000..].fill(index as u8);
+        }
+        assert_eq!(layout.size, source.len() as u64);
+        let mut pixels = vec![0; 128 * 32 * 32 * 16];
+        layout.detile(&source, 0, 0, &mut pixels, 512, 16384).unwrap();
+        for (index, slab) in pixels.chunks_exact(0x20000).enumerate() {
+            assert!(slab.iter().all(|&byte| byte == index as u8));
+        }
+        let mut target = vec![0xcd; source.len()];
+        layout.tile(&mut target, 0, 0, &pixels, 512, 16384).unwrap();
+        assert_eq!(source, target);
+    }
+
+    #[test]
+    fn thick_volume_upload_skips_the_second_slabs_tail_and_lower_mips() {
+        let d = desc(Dimension::Tex3d, [64, 64, 32], 7, 4, 1, Swizzle::SW_64KB_S);
+        let layout = Layout::new(&d).unwrap();
+        // Mark the two independently specified mip-0 regions. The other
+        // levels must neither leak into the upload nor be touched on write.
+        let mut source = vec![0xcd; 0xc0000];
+        source[0x20000..0x60000].fill(0x11);
+        source[0x80000..0xc0000].fill(0x22);
+        let mut pixels = vec![0; 0x80000];
+        layout.detile(&source, 0, 0, &mut pixels, 256, 16384).unwrap();
+        assert!(pixels[..0x40000].iter().all(|&x| x == 0x11));
+        assert!(pixels[0x40000..].iter().all(|&x| x == 0x22));
+        let mut target = vec![0xcd; 0xc0000];
+        layout.tile(&mut target, 0, 0, &pixels, 256, 16384).unwrap();
+        assert_eq!(source, target);
+    }
+
+    #[test]
     fn detile_and_tile_handle_unaligned_slices_and_tight_pitches() {
         let layout = Layout::new(&desc(
             Dimension::Tex2d,
