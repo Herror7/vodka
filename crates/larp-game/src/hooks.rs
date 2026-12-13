@@ -574,6 +574,28 @@ pub struct VideoPlanes {
 /// Mip streaming's decisions, for the diagnostics counts that follow each
 /// mip slot (`larp_gpu` `texevents` `mips`). Read in the title's code;
 /// a mip slot is named by the u16 at texinfo+6, the index into the slot array.
+/// `tex_stream_budget_fit` and its owner/texinfo table RVAs for opt-in
+/// ped mip-cap protection and world mip hysteresis (`LARP_MIP_CAP_MODE`).
+#[derive(Debug, Clone, Copy)]
+pub struct MipBudgetFit {
+    /// `tex_stream_budget_fit(ctx) -> u64`.
+    pub fit: Function,
+    /// `u32` active owner count (`owner_order` / `owners` length).
+    pub owner_count: usize,
+    /// `*const u32` priority-sorted owner ID array (`id = word & 0xFFFF`).
+    pub owner_order: usize,
+    /// `*mut u8` 16-byte owner records (`+0xD` desired band, `+0xE` cap byte).
+    pub owners: usize,
+    /// `usize` 16-byte owner-entry table (`slot_id` -> `tex_key` at `+4`).
+    pub owner_entries: usize,
+    /// `usize` 48-byte owner-node chain (`+0x20`/`+0x24` next, `+0x26` slot_id).
+    pub owner_nodes: usize,
+    /// `[usize; 256]` texinfo page pointer array indexed by `(tex_key >> 15) & 0xFF`.
+    pub texinfo_tables: usize,
+    /// `[usize; 256]` archive file pointer array (`+36` JOAAT `.ttpf` path hash).
+    pub archive_files: usize,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct MipCounts {
     /// `tex_mip_job_add_entry_q(job, texinfo, target, prio) -> u32`: adds
@@ -645,6 +667,7 @@ pub struct MipCounts {
     pub scales: usize,
     pub mip_bias: usize,
     pub motion: usize,
+    pub budget_fit: Option<MipBudgetFit>,
 }
 
 /// The title's settings manager, through which the layer's settings
@@ -1818,6 +1841,17 @@ const HOOKS: &[Hooks] = &[Hooks {
         scales: 0x712_8834,
         mip_bias: 0x75B_3120,
         motion: 0x98D_7800,
+        budget_fit: Some(MipBudgetFit {
+            // push r15, r14, r12, rsi, rdi.
+            fit: Function { rva: 0x3E4_4840, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57], rip_relative: &[] },
+            owner_count: 0x98C_C2BC,
+            owner_order: 0x98C_C2C0,
+            owners: 0x98C_C2C8,
+            owner_entries: 0x98C_C2D0,
+            owner_nodes: 0x98C_C2D8,
+            texinfo_tables: 0x98D_4B40,
+            archive_files: 0x929_CF20,
+        }),
     }),
     video_planes: Some(VideoPlanes {
         // push rsi, rdi, rbx; sub rsp, 20h.
