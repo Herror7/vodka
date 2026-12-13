@@ -650,6 +650,17 @@ pub(crate) fn available_commit_headroom() -> Option<u64> {
     ok.then_some(m.ullAvailPageFile)
 }
 
+/// Installed physical RAM in GiB (floored, matching `GlobalMemoryStatusEx`), or `None` on failure.
+pub(crate) fn total_ram_gib() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain data the call fills in.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a sized structure.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
+    (ok && m.ullTotalPhys > 0).then_some(m.ullTotalPhys >> 30)
+}
+
 /// Optional card mirrors only. Adapted from dazacode's VODKA #919
 /// (LarpCity #1162, Kelvaroq 0091/0099). Opt in with a positive MiB
 /// count. A system-only mirror can itself need a CPU snapshot on writes.

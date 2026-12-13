@@ -57,6 +57,7 @@ unsafe extern "C" {
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    fn larp_d3d12ma_compactable_bytes(heaps: *mut c_void, pooled: *mut u64, taken: *mut u64);
     // LarpCity PR #5691: heap compaction.
     fn larp_d3d12ma_where(heaps: *mut c_void, texture: *mut c_void, heap: *mut u64, taken: *mut u64, size: *mut u64);
     fn larp_d3d12ma_sparse(heaps: *mut c_void, most: u64, sparse: *mut u64, cap: u64, count: *mut u64, free: *mut u64);
@@ -338,6 +339,16 @@ pub(crate) fn block_usage() -> Option<[u64; 4]> {
     Some([count, pooled, all, taken])
 }
 
+/// Pooled and taken bytes across only the compactable non-target pools
+/// (excluding pool 1, RT/DS targets, which compaction never relocates).
+pub(crate) fn compactable_usage() -> Option<[u64; 2]> {
+    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let (mut pooled, mut taken) = (0u64, 0u64);
+    // SAFETY: the allocator is live for the run; the out pointers are ours.
+    unsafe { larp_d3d12ma_compactable_bytes(allocator.raw, &mut pooled, &mut taken) };
+    Some([pooled, taken])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -419,6 +430,8 @@ mod tests {
         fn larp_d3d12ma_fail_growths(count: i32);
     }
 
+    static SHIM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// The shim's counts of its heaps grow a map and a list, which throw where
     /// memory is short: the shim answers a failure and gives the allocator's
     /// piece back, and nothing is thrown across to Rust (which would end the
@@ -426,6 +439,7 @@ mod tests {
     /// (LarpCity PR #5691.)
     #[test]
     fn a_failed_growth_of_the_shims_counts_is_an_answer_and_gives_the_piece_back() {
+        let _guard = SHIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use windows::Win32::Foundation::E_OUTOFMEMORY;
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
         use windows::Win32::Graphics::Direct3D12::*;
@@ -489,6 +503,172 @@ mod tests {
 
             drop(texture);
             assert_eq!(taken(), 0);
+        }
+    }
+
+    #[test]
+    fn sparse_ignores_free_space_in_other_pools_and_compactable_bytes_excludes_targets() {
+        let _guard = SHIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        use windows::Win32::Graphics::Dxgi::CreateDXGIFactory1;
+        // SAFETY: plain DXGI/D3D12/shim calls on a local WARP device.
+        unsafe {
+            let Ok(adapter) = CreateDXGIFactory1::<IDXGIFactory4>().and_then(|f| f.EnumWarpAdapter::<IDXGIAdapter>()) else {
+                eprintln!("no WARP adapter: skipped");
+                return;
+            };
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).is_err() {
+                eprintln!("no WARP device: skipped");
+                return;
+            }
+            let device = device.expect("device");
+            let mut heaps = std::ptr::null_mut();
+            larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), BLOCK_COMPACT, allocator_flags(), &mut heaps)
+                .ok()
+                .expect("allocator");
+
+            let place = |desc: &D3D12_RESOURCE_DESC| -> ID3D12Resource {
+                let mut tex = std::ptr::null_mut();
+                let (mut bytes, mut how, mut saved) = (0, 0, 0);
+                larp_d3d12ma_texture(
+                    heaps,
+                    device.as_raw(),
+                    desc,
+                    D3D12_RESOURCE_STATE_COMMON.0,
+                    1,
+                    &mut tex,
+                    &mut bytes,
+                    &mut how,
+                    &mut saved,
+                )
+                .ok()
+                .expect("placed");
+                ID3D12Resource::from_raw(tex)
+            };
+
+            // 1. Render target goes to pool 1; compactable_bytes must exclude it.
+            let rt_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 512,
+                Height: 512,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                ..Default::default()
+            };
+            let rt = place(&rt_desc);
+            let (mut pooled, mut taken) = (1u64, 1u64);
+            larp_d3d12ma_compactable_bytes(heaps, &mut pooled, &mut taken);
+            assert_eq!((pooled, taken), (0, 0), "RT/DS pool 1 must not count as compactable");
+
+            // 2. Make a dense (>50% of 16 MiB) pool-0 heap with free space left over,
+            //    and one sparse texture in pool 3 (2 MiB, <50% of 16 MiB) with NO dense pool-3 heap.
+            let med_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 512,
+                Height: 512,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            let dense_pool0: Vec<_> = (0..10).map(|_| place(&med_desc)).collect(); // ~10 MiB / 16 MiB (>50%, ~6 MiB free)
+            let large_desc = D3D12_RESOURCE_DESC {
+                Width: 1024,
+                Height: 512, // ~2 MiB -> pool 3
+                ..med_desc
+            };
+            let sparse_pool3 = place(&large_desc);
+
+            let (mut sparse, mut count, mut free) = ([0u64; 8], 0u64, 99u64);
+            larp_d3d12ma_sparse(heaps, 500, sparse.as_mut_ptr(), 8, &mut count, &mut free);
+            assert_eq!(free, 0, "pool 0 free space must not count as destination room for pool 3");
+
+            drop(sparse_pool3);
+            drop(dense_pool0);
+            drop(rt);
+        }
+    }
+
+    #[test]
+    fn relocate_rejects_equal_occupancy_destination() {
+        let _guard = SHIM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        use windows::Win32::Graphics::Dxgi::CreateDXGIFactory1;
+        // SAFETY: plain DXGI/D3D12/shim calls on a local WARP device.
+        unsafe {
+            let Ok(adapter) = CreateDXGIFactory1::<IDXGIFactory4>().and_then(|f| f.EnumWarpAdapter::<IDXGIAdapter>()) else {
+                eprintln!("no WARP adapter: skipped");
+                return;
+            };
+            let mut device: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).is_err() {
+                eprintln!("no WARP device: skipped");
+                return;
+            }
+            let device = device.expect("device");
+            let mut heaps = std::ptr::null_mut();
+            larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), BLOCK_COMPACT, allocator_flags(), &mut heaps)
+                .ok()
+                .expect("allocator");
+
+            let large_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 1024,
+                Height: 1024, // 4 MiB -> pool 3 (16 MiB blocks: 4 textures per block)
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            let place = || -> ID3D12Resource {
+                let mut tex = std::ptr::null_mut();
+                let (mut bytes, mut how, mut saved) = (0, 0, 0);
+                larp_d3d12ma_texture(
+                    heaps,
+                    device.as_raw(),
+                    &large_desc,
+                    D3D12_RESOURCE_STATE_COMMON.0,
+                    1,
+                    &mut tex,
+                    &mut bytes,
+                    &mut how,
+                    &mut saved,
+                )
+                .ok()
+                .expect("placed");
+                ID3D12Resource::from_raw(tex)
+            };
+
+            // Fill heap A (4 textures = 16 MiB) and spill 1 texture into heap B (4 MiB).
+            let mut heap_a: Vec<_> = (0..4).map(|_| place()).collect();
+            let heap_b_tex = place();
+            // Drop 3 from heap A so heap A and heap B both hold exactly 1 texture (4 MiB each).
+            heap_a.truncate(1);
+
+            let mut moved = std::ptr::null_mut();
+            let mut bytes = 0u64;
+            let hr = larp_d3d12ma_relocate(
+                heaps,
+                device.as_raw(),
+                heap_b_tex.as_raw(),
+                D3D12_RESOURCE_STATE_COPY_DEST.0,
+                &mut moved,
+                &mut bytes,
+            );
+            assert!(hr.is_err() && moved.is_null(), "equal-occupancy relocate must be rejected to prevent ping-pong");
+
+            drop(heap_b_tex);
+            drop(heap_a);
         }
     }
 

@@ -907,6 +907,25 @@ thread_local! {
     static TRANSLATOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+fn default_threads(effective_cpus: usize) -> usize {
+    // Empirical 6C/12T A/B benchmark (Ryzen 6C/12T city pure-CPU): 6 translators
+    // hit 43.00 median FPS (23.30 ms, cpu_med 6.00 ms) vs 40.80 FPS with 10
+    // (+2.20 FPS / +5.4%) because 10 translators oversubscribe 6 physical cores
+    // alongside the Xbox title threads. Half effective frame cores (6 on 12T or
+    // 6P+4E hybrid, 8 on homogeneous 16T+) avoids oversubscribing P-cores.
+    (effective_cpus / 2).clamp(2, 8)
+}
+
+fn default_fast_cores(env: Option<&str>, effective_cpus: usize, total_cpus: usize) -> bool {
+    match env.map(str::trim) {
+        Some("1" | "fast" | "pcores" | "FAST" | "PCORES") => true,
+        Some("0" | "all" | "off" | "ALL" | "OFF") => false,
+        // On hybrid CPUs (where frame threads are pinned to a P-core subset),
+        // keep ABOVE_NORMAL translators on P-cores so they don't straggle on E-cores.
+        _ => effective_cpus < total_cpus,
+    }
+}
+
 fn threads() -> usize {
     if let Ok(raw) = std::env::var("LARP_THIN_THREADS")
         && let Ok(n) = raw.trim().parse::<usize>()
@@ -914,13 +933,7 @@ fn threads() -> usize {
     {
         return n.min(MOST_THREADS);
     }
-    let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
-    // Empirical 6C/12T A/B benchmark (Ryzen 6C/12T city pure-CPU): 6 translators
-    // hit 43.00 median FPS (23.30 ms, cpu_med 6.00 ms) vs 40.80 FPS with 10
-    // (+2.20 FPS / +5.4%) because 10 translators oversubscribe 6 physical cores
-    // alongside the Xbox title threads. Half logical cores (6 on 12T, 8 on 16T+)
-    // keeps both title and translator threads off each other's cores.
-    (cpus / 2).clamp(2, 8)
+    default_threads(crate::host::effective_frame_threads())
 }
 
 fn start() {
@@ -929,9 +942,12 @@ fn start() {
         std::env::var("LARP_THIN_PRIORITY").ok().as_deref().map(str::trim),
         Some("0" | "normal" | "off" | "NORMAL" | "OFF")
     );
-    let fast_cores = matches!(
-        std::env::var("LARP_THIN_CORES").ok().as_deref().map(str::trim),
-        Some("1" | "fast" | "pcores" | "FAST" | "PCORES")
+    let total_cpus = std::thread::available_parallelism().map_or(8, |c| c.get());
+    let effective_cpus = crate::host::effective_frame_threads();
+    let fast_cores = default_fast_cores(
+        std::env::var("LARP_THIN_CORES").ok().as_deref(),
+        effective_cpus,
+        total_cpus,
     );
     for i in 0..n {
         let worker = move || {
@@ -2609,5 +2625,18 @@ mod upload_tests {
         // Leaving/dropping the recording must release the pinned ref and free `Dummy`.
         list.thin.leave();
         assert!(dropped.load(Ordering::SeqCst), "pinned COM object must be released when recording ends");
+    }
+
+    #[test]
+    fn hybrid_cpu_sizes_translators_by_pcores_and_pins_fast_cores() {
+        // 6P+4E (12 effective P-core threads out of 16 total): 6 translators on P-cores.
+        assert_eq!(super::default_threads(12), 6);
+        assert!(super::default_fast_cores(None, 12, 16));
+        assert!(!super::default_fast_cores(Some("all"), 12, 16));
+        assert!(!super::default_fast_cores(Some("0"), 12, 16));
+        // Homogeneous 8C/16T: 8 translators, unpinned by default unless explicitly requested.
+        assert_eq!(super::default_threads(16), 8);
+        assert!(!super::default_fast_cores(None, 16, 16));
+        assert!(super::default_fast_cores(Some("fast"), 16, 16));
     }
 }

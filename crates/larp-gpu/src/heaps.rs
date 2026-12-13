@@ -222,7 +222,14 @@ static UPLOAD_GROWTH: crate::refill::Refill = crate::refill::Refill::new();
 const UPLOAD_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 const UPLOAD_LIMIT: usize = 8;
 const UPLOAD_IDLE_MS: u64 = 10_000;
+/// Trim empty system-RAM upload heaps when host physical RAM or commit drops below 2 GiB.
+const UPLOAD_HOST_RAM_PRESSURE_BYTES: u64 = 2 << 30;
 static PRESSURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn host_ram_pressure(avail_phys: Option<u64>, avail_commit: Option<u64>) -> bool {
+    avail_phys.is_some_and(|b| b < UPLOAD_HOST_RAM_PRESSURE_BYTES)
+        || avail_commit.is_some_and(|b| b < UPLOAD_HOST_RAM_PRESSURE_BYTES)
+}
 
 fn needs_room(pool: &Pool) -> bool {
     pool.growth == Growth::Ready && !PRESSURE.load(Ordering::Relaxed)
@@ -261,8 +268,13 @@ pub(crate) fn second() {
     if !crate::perf_flags::upload_heap_retain() && !crate::perf_flags::heap_grow_one() {
         return;
     }
-    let pressure = crate::host::host().and_then(|h| h.video_memory())
+    let vram_pressure = crate::host::host().and_then(|h| h.video_memory())
         .is_some_and(|[_, _, budget, used]| budget > 0 && used > budget / 4 * 3);
+    let ram_pressure = host_ram_pressure(
+        crate::host::available_physical_ram(),
+        crate::host::available_commit_headroom(),
+    );
+    let pressure = vram_pressure || ram_pressure;
     PRESSURE.store(pressure, Ordering::Relaxed);
     if !crate::perf_flags::upload_heap_retain() {
         return;
@@ -820,4 +832,19 @@ pub(crate) fn counts() -> [u64; 5] {
         heaps,
         COUNT[3].load(Ordering::Relaxed),
     ]
+}
+
+#[cfg(test)]
+mod upload_pressure_tests {
+    use super::{UPLOAD_HOST_RAM_PRESSURE_BYTES, host_ram_pressure};
+
+    #[test]
+    fn host_ram_pressure_triggers_below_2_gib_phys_or_commit() {
+        const GIB: u64 = 1 << 30;
+        assert!(!host_ram_pressure(None, None));
+        assert!(!host_ram_pressure(Some(UPLOAD_HOST_RAM_PRESSURE_BYTES), Some(UPLOAD_HOST_RAM_PRESSURE_BYTES)));
+        assert!(!host_ram_pressure(Some(4 * GIB), Some(8 * GIB)));
+        assert!(host_ram_pressure(Some(UPLOAD_HOST_RAM_PRESSURE_BYTES - 1), Some(8 * GIB)));
+        assert!(host_ram_pressure(Some(8 * GIB), Some(UPLOAD_HOST_RAM_PRESSURE_BYTES - 1)));
+    }
 }
