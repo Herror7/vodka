@@ -13,7 +13,7 @@
 //! gameinput), shown from the start with `LARP_PERF_OVERLAY=1`. The
 //! settings menu, in the middle, shows beside it.
 //!
-//! Hidden, a present reads one atomic here. Shown, each of the title's
+//! Only the full panel samples CPU time inside Present. Each of the title's
 //! frames at the host's present notes its time ([`frame`]), and four times a
 //! second a worker makes and draws the panel from the recorded times, the
 //! frame line's figures ([`second`]), and the system's memory queries.
@@ -72,6 +72,7 @@ pub fn toggle() {
             super::hide_corner();
         }
         Size::Simple | Size::Full => {
+            PRESENT_TIMES.store(0, Ordering::Relaxed);
             // Preserve collected frame history when switching Simple -> Full
             // and force an immediate redraw on the next frame.
             if let Some(s) = held.as_mut() {
@@ -84,6 +85,30 @@ pub fn toggle() {
 /// Swap chain presents so far, on either path (the title's frames, and
 /// frame generation's own with them).
 static PRESENTS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn full() -> bool {
+    Size::of(toggles()) == Size::Full
+}
+
+// One atomic snapshot per panel refresh (250 ms). Keep actual DXGI
+// calls separate from the pictures added to PRESENTS by SDKs.
+static PRESENT_TIMES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn present_time(us: u64) {
+    PRESENT_TIMES.fetch_add((us << 32) | 1, Ordering::Relaxed);
+}
+
+fn mean_present_ms(sample: u64) -> Option<f64> {
+    let calls = sample as u32;
+    (calls != 0).then(|| (sample >> 32) as f64 / f64::from(calls) / 1000.0)
+}
+
+#[test]
+fn present_average_counts_calls_including_submicrosecond_ones() {
+    assert_eq!(mean_present_ms(0), None);
+    assert_eq!(mean_present_ms((7500 << 32) | 3), Some(2.5));
+    assert_eq!(mean_present_ms(1), Some(0.0));
+}
 
 /// A swap chain present was made.
 pub(crate) fn presented() {
@@ -371,6 +396,7 @@ mod sampler {
         refreshed: Option<Instant>,
         /// The presents' count at the last refreshes, oldest first.
         presents: VecDeque<(Instant, u64)>,
+        present_ms: Option<f64>,
     }
 
     impl Sampler {
@@ -383,6 +409,7 @@ mod sampler {
                 minute_ms: 0.0,
                 refreshed: None,
                 presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
+                present_ms: None,
             }
         }
 
@@ -401,6 +428,7 @@ mod sampler {
             self.times.clone_from(&from.times);
             self.minute.clone_from(&from.minute);
             self.presents.clone_from(&from.presents);
+            self.present_ms = from.present_ms;
         }
     }
 
@@ -566,6 +594,9 @@ mod sampler {
             return;
         }
         s.refreshed = Some(now);
+        if Size::of(t) == Size::Full {
+            s.present_ms = super::mean_present_ms(super::PRESENT_TIMES.swap(0, Ordering::Relaxed));
+        }
         s.presents.push_back((now, PRESENTS.load(Ordering::Relaxed)));
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
@@ -787,6 +818,10 @@ mod sampler {
                 for label in ["1% low", "0.1% low", "longest"] {
                     rows.push(line(label, "-", Tone::Dim));
                 }
+            }
+            rows.push(line("Sync", crate::display_sync::panel_label(), Tone::Value));
+            if let Some(ms) = self.present_ms {
+                rows.push(line("Present CPU", format!("{ms:.2} ms"), Tone::Value));
             }
             // The card's last second, from the frame line.
             let [busy, copied] = [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
