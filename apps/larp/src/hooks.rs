@@ -2121,6 +2121,310 @@ pub fn view_pool_free(blake3_hex: &str, base: usize) {
     }
 }
 
+static BUDGET_FIT_ORIG: AtomicUsize = AtomicUsize::new(0);
+static BUDGET_FIT_STATE: std::sync::OnceLock<BudgetFitState> = std::sync::OnceLock::new();
+/// 0 = off, 1 = peds only (`ttdb/peds/*.ttpf`), 2 = all owners, 3 = desired_band==3.
+static BUDGET_FIT_MODE: AtomicUsize = AtomicUsize::new(0);
+/// Maximum mip band cap (1..=3) allowed for non-ped world textures in mode=peds.
+static WORLD_MAX_CAP: AtomicUsize = AtomicUsize::new(3);
+static BUDGET_FIT_LOG_STATE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+static BUDGET_FIT_TRACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct BudgetFitState {
+    base: usize,
+    fit: larp_game::hooks::MipBudgetFit,
+    used: usize,
+    budget: usize,
+    starved: usize,
+}
+
+/// JOAAT path hashes of all character/ped/skin/decoration `.ttpf` archives.
+const PED_TTPF_HASHES: [u32; 11] = [
+    0x88dc_8132, // platform:/ttdb/peds/decorations_0_3.ttpf
+    0xee05_3590, // platform:/ttdb/peds/decorations_1_3.ttpf
+    0x37c7_09bf, // platform:/ttdb/peds/decorations_2_3.ttpf
+    0xe225_2650, // platform:/ttdb/peds/decorations_3_3.ttpf
+    0x4054_13f2, // platform:/ttdb/peds/ttdb_peds_0_3.ttpf
+    0x5d03_373b, // platform:/ttdb/peds/ttdb_peds_1_3.ttpf
+    0xf64c_b6df, // platform:/ttdb/peds/ttdb_peds_2_3.ttpf
+    0xdd8f_bf3f, // platform:/ttdb/peds/ttdb_peds_3_3.ttpf
+    0x8204_0f10, // platform:/ttdb/peds/peds_loose.ttpf
+    0x23e7_f3fe, // platform:/ttdb/peds/ttdb_peds.ttpf
+    0xff0a_e9e3, // pack:/core_restofworld/data/ttdb/peds/ttdb_peds.ttpf
+];
+
+#[inline]
+unsafe fn owner_is_ped(
+    state: &BudgetFitState,
+    nodes: usize,
+    entries: usize,
+    owner: *const u8,
+) -> bool {
+    unsafe {
+        let mut rec_id = (owner.add(0x8) as *const u32).read() & 0x3_FFFF;
+        if rec_id == 0 || nodes == 0 || entries == 0 {
+            return false;
+        }
+        for _ in 0..2 {
+            let node = nodes + (rec_id as usize - 1) * 48;
+            let slot_id = *((node + 0x26) as *const u16) as usize;
+            if slot_id != 0 {
+                let tex_key = *((entries + (slot_id - 1) * 16 + 4) as *const u32);
+                let table_idx = ((tex_key >> 15) & 0xFF) as usize;
+                let elem_idx = (tex_key & 0x7FFF) as usize;
+                let texinfo_arr = *((state.base + state.fit.texinfo_tables + table_idx * 8) as *const usize);
+                if texinfo_arr != 0 {
+                    let texinfo = texinfo_arr + elem_idx * 8;
+                    let file_idx = *((texinfo + 4) as *const u8) as usize;
+                    let file = *((state.base + state.fit.archive_files + file_idx * 8) as *const usize);
+                    if file != 0 {
+                        let path_hash = *((file + 36) as *const u32);
+                        return PED_TTPF_HASHES.contains(&path_hash);
+                    }
+                }
+            }
+            let lo = *((node + 0x20) as *const u16) as u32;
+            let hi = (*((node + 0x24) as *const u8) as u32) & 0x3;
+            rec_id = (hi << 16) | lo;
+            if rec_id == 0 {
+                break;
+            }
+        }
+        false
+    }
+}
+
+static WORLD_CAP_HOLD: std::sync::OnceLock<Box<[std::sync::atomic::AtomicU64]>> = std::sync::OnceLock::new();
+static HYSTERESIS_EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+static LAST_UPGRADE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAST_DOWNGRADE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const HYSTERESIS_MS: u64 = 1_200;
+const UPGRADE_INTERVAL_MS: u64 = 32;
+const UPGRADE_BURST_HEADROOM: u32 = 12;
+const UPGRADE_BURST_TIGHT: u32 = 4;
+const DOWNGRADE_INTERVAL_MS: u64 = 32;
+const DOWNGRADE_BURST: u32 = 4;
+
+fn world_cap_table() -> &'static [std::sync::atomic::AtomicU64] {
+    WORLD_CAP_HOLD.get_or_init(|| {
+        (0..65536).map(|_| std::sync::atomic::AtomicU64::new(0)).collect::<Vec<_>>().into_boxed_slice()
+    })
+}
+
+fn hysteresis_now_ms() -> u64 {
+    let epoch = HYSTERESIS_EPOCH.get_or_init(std::time::Instant::now);
+    epoch.elapsed().as_millis() as u64 + 1
+}
+
+#[inline]
+unsafe fn write_cap(cap_byte: *mut u8, old: u8, cap: u64) -> u8 {
+    let next = (old & 0xF1) | ((cap as u8) << 1);
+    unsafe { cap_byte.write(next) };
+    next
+}
+
+/// Post-hook of `tex_stream_budget_fit` (`MipCounts::budget_fit`):
+/// keeps character/ped texture owners at full mip 0 (`cap = 3`) while pacing
+/// non-ped world texture mip transitions and capping world mips under VRAM pressure.
+extern "system" fn budget_fit_hook(ctx: usize) -> u64 {
+    let original: extern "system" fn(usize) -> u64 =
+        unsafe { std::mem::transmute(BUDGET_FIT_ORIG.load(Ordering::Acquire)) };
+    let ret = original(ctx);
+    let mode = BUDGET_FIT_MODE.load(Ordering::Relaxed);
+    if let Some(state) = BUDGET_FIT_STATE.get().filter(|_| mode != 0) {
+        let do_log = BUDGET_FIT_TRACE.load(Ordering::Relaxed)
+            && BUDGET_FIT_LOG_STATE
+                .try_lock()
+                .ok()
+                .is_some_and(|mut g| {
+                    if g.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2)) {
+                        false
+                    } else {
+                        *g = Some(std::time::Instant::now());
+                        true
+                    }
+                });
+        unsafe {
+            let base = state.base;
+            let count = *((base + state.fit.owner_count) as *const u32) as usize;
+            let order = *((base + state.fit.owner_order) as *const *const u32);
+            let owners = *((base + state.fit.owners) as *const *mut u8);
+            let nodes = *((base + state.fit.owner_nodes) as *const usize);
+            let entries = *((base + state.fit.owner_entries) as *const usize);
+            if !order.is_null() && !owners.is_null() && count > 0 {
+                let used = *((base + state.used) as *const u64);
+                let budget = *((base + state.budget) as *const u64);
+                let starved = *((base + state.starved) as *const u8) != 0;
+                let vram_pressure = larp_hle::cardmem::pressure_level() >= 1;
+                let pool_active = used >= (1024 << 20);
+                let has_headroom = !starved && !vram_pressure && used.saturating_add(128 << 20) < budget;
+                let now_ms = hysteresis_now_ms();
+                let table = world_cap_table();
+                let mut protected = 0u32;
+                let mut restored = 0u32;
+                let mut clamped = 0u32;
+                let elapsed_up = now_ms.saturating_sub(LAST_UPGRADE_MS.load(Ordering::Relaxed));
+                let mut upgrades_left = if !starved && !vram_pressure && elapsed_up >= UPGRADE_INTERVAL_MS {
+                    if has_headroom { UPGRADE_BURST_HEADROOM } else { UPGRADE_BURST_TIGHT }
+                } else {
+                    0
+                };
+                let mut did_upgrade = false;
+                let elapsed_down = now_ms.saturating_sub(LAST_DOWNGRADE_MS.load(Ordering::Relaxed));
+                let near_full = vram_pressure || used.saturating_add(160 << 20) >= budget;
+                let mut downgrades_left = if elapsed_down >= DOWNGRADE_INTERVAL_MS {
+                    if starved {
+                        DOWNGRADE_BURST * 6
+                    } else if near_full {
+                        DOWNGRADE_BURST * 2
+                    } else {
+                        DOWNGRADE_BURST
+                    }
+                } else {
+                    0
+                };
+                let base_world_cap = (WORLD_MAX_CAP.load(Ordering::Relaxed) as u64).clamp(1, 3);
+                let world_max_cap = if vram_pressure { base_world_cap.min(2) } else { base_world_cap };
+                let mut did_downgrade = false;
+                for idx in 0..count {
+                    let id = (order.add(idx).read() & 0xFFFF) as usize;
+                    if id == 0 {
+                        continue;
+                    }
+                    let owner = owners.add((id - 1) * 16);
+                    let desired_band = ((owner.add(0xD).read() >> 1) & 7) as u64;
+                    let keep = match mode {
+                        1 => owner_is_ped(state, nodes, entries, owner),
+                        2 => true,
+                        3 => desired_band >= 3,
+                        _ => false,
+                    };
+                    let cap_byte = owner.add(0xE);
+                    let mut old = cap_byte.read();
+                    let mut cur_cap = ((old >> 1) & 7) as u64;
+                    if keep {
+                        protected += 1;
+                        if cur_cap != 3 {
+                            write_cap(cap_byte, old, 3);
+                            restored += 1;
+                        }
+                    } else if mode == 1 {
+                        if cur_cap > world_max_cap {
+                            old = write_cap(cap_byte, old, world_max_cap);
+                            cur_cap = world_max_cap;
+                        }
+                        if pool_active && id < table.len() {
+                            let slot = &table[id];
+                            let prev = slot.load(Ordering::Relaxed);
+                            let prev_ms = prev >> 3;
+                            let prev_enc = prev & 7;
+                            let prev_cap = prev_enc.saturating_sub(1).min(world_max_cap);
+                            let held_cap = if prev_enc == 0 { world_max_cap } else { prev_cap };
+                            if cur_cap < held_cap {
+                                if downgrades_left > 0 {
+                                    downgrades_left -= 1;
+                                    did_downgrade = true;
+                                    slot.store((now_ms << 3) | (cur_cap + 1), Ordering::Relaxed);
+                                } else {
+                                    write_cap(cap_byte, old, held_cap);
+                                    clamped += 1;
+                                }
+                            } else if cur_cap < world_max_cap && cur_cap == held_cap {
+                                slot.store((now_ms << 3) | (cur_cap + 1), Ordering::Relaxed);
+                            } else if cur_cap < world_max_cap || prev_enc != 0 {
+                                let urgent_closeup = !starved && desired_band >= 3 && prev_cap == 0;
+                                if !urgent_closeup
+                                    && (upgrades_left == 0 || now_ms.saturating_sub(prev_ms) < HYSTERESIS_MS)
+                                {
+                                    write_cap(cap_byte, old, prev_cap);
+                                    clamped += 1;
+                                } else {
+                                    if upgrades_left > 0 {
+                                        upgrades_left -= 1;
+                                        did_upgrade = true;
+                                    }
+                                    let next_slot = if cur_cap < world_max_cap {
+                                        (now_ms << 3) | (cur_cap + 1)
+                                    } else {
+                                        0
+                                    };
+                                    slot.store(next_slot, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                    }
+                }
+                if did_upgrade {
+                    LAST_UPGRADE_MS.store(now_ms, Ordering::Relaxed);
+                }
+                if did_downgrade {
+                    LAST_DOWNGRADE_MS.store(now_ms, Ordering::Relaxed);
+                }
+                if do_log {
+                    tracing::info!(
+                        "mip cap fix: owners={count} ped_prot={protected} restored={restored} hyst_clamped={clamped} pool={:.1}/{:.1}MB starved={}",
+                        used as f64 / 1048576.0,
+                        budget as f64 / 1048576.0,
+                        u8::from(starved),
+                    );
+                }
+            }
+        }
+    }
+    ret
+}
+
+/// Detours `tex_stream_budget_fit` on builds we have `MipCounts::budget_fit` for when
+/// `LARP_MIP_CAP_MODE=peds|all|band3` is set (off by default unless requested).
+pub fn mip_budget_cap_fix(blake3_hex: &str, base: usize) {
+    let mode_str = std::env::var("LARP_MIP_CAP_MODE").ok();
+    let mode = match mode_str.as_deref() {
+        Some("peds") => 1,
+        Some("all") => 2,
+        Some("band3") => 3,
+        _ => 0,
+    };
+    if mode == 0 {
+        return;
+    }
+    let Some(m) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.mip_counts) else {
+        return;
+    };
+    let Some(fit) = m.budget_fit else {
+        return;
+    };
+    let world_max_cap = std::env::var("LARP_WORLD_MAX_CAP")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(3, |v| v.clamp(1, 3));
+    let _ = BUDGET_FIT_STATE.set(BudgetFitState {
+        base,
+        fit,
+        used: m.used,
+        budget: m.budget,
+        starved: m.starved,
+    });
+    BUDGET_FIT_MODE.store(mode, Ordering::Release);
+    WORLD_MAX_CAP.store(world_max_cap, Ordering::Release);
+    BUDGET_FIT_TRACE.store(std::env::var_os("LARP_TRACE_MIPS").is_some(), Ordering::Release);
+    match unsafe {
+        larp_loader::detour(
+            base + fit.fit.rva,
+            fit.fit.entry,
+            fit.fit.rip_relative,
+            budget_fit_hook as *const () as usize,
+            &BUDGET_FIT_ORIG,
+        )
+    } {
+        Ok(()) => tracing::info!(
+            "mip cap fix: hooked tex_stream_budget_fit at title+{:#x} (mode={}, world_max_cap={world_max_cap})",
+            fit.fit.rva,
+            mode_str.as_deref().unwrap_or("peds")
+        ),
+        Err(e) => tracing::warn!("mip cap fix: tex_stream_budget_fit detour failed: {e}"),
+    }
+}
+
 /// In place of `tex_stream_band_from_thresholds(d2, thresholds, n, scale)`:
 /// the title's band (`larp_game::hooks` `Hooks::stream_band` has its
 /// rule), less the levels the texture detail or the streaming pressure asks
