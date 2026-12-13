@@ -517,12 +517,13 @@ fn twin_texture(
         let of = unsafe { depth.GetDesc() };
         let planes = u32::from(of.MipLevels) * u32::from(of.DepthOrArraySize);
         let mut bytes = 0;
+        let count = if compact_stencil() { u32::from(of.MipLevels) } else { planes };
         // SAFETY: a plain query; the out pointer is ours.
         unsafe {
             host.device.GetCopyableFootprints(
                 &of,
                 planes,
-                planes,
+                count,
                 0,
                 None,
                 None,
@@ -3501,3 +3502,12 @@ static RESOURCE_FUNCTIONS: Table<32> = {
     f[14] = heap_properties as *const (); // 0x70
     Table(f)
 };
+
+/// Reuse depth-copy footprints across array slices when twin scratch is enabled.
+pub(crate) fn compact_stencil() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| matches!(
+        std::env::var("LARP_TWIN_SCRATCH").ok().as_deref().map(str::trim),
+        Some("1" | "on" | "true" | "yes" | "ON" | "TRUE" | "YES")
+    ))
+}

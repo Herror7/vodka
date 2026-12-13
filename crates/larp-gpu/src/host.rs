@@ -2493,7 +2493,7 @@ pub(crate) struct HostList {
     gpu_work: std::sync::atomic::AtomicU8,
     /// What the last depth copy made equal when `gpu_work` is
     /// GPU_TWIN_SYNCED. The list holds both sides for the recording.
-    synced_twin: Mutex<Option<TwinSync>>,
+    synced_twin: Mutex<TwinSyncTracker>,
     /// Title barriers can be replayed on a submission prelude when the
     /// list only records barriers and no depth-twin work or other commands.
     barrier_batches: Mutex<Vec<crate::barriers::Batch>>,
@@ -7623,7 +7623,7 @@ impl Host {
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
                 indirect_epoch: std::sync::atomic::AtomicU64::new(0),
                 gpu_work: std::sync::atomic::AtomicU8::new(GPU_EMPTY),
-                synced_twin: Mutex::new(None),
+                synced_twin: Mutex::new(TwinSyncTracker::default()),
                 barrier_batches: Mutex::default(),
                 pending_close: std::sync::atomic::AtomicBool::new(false),
                 dirty: std::sync::atomic::AtomicU16::new(0),
@@ -11292,6 +11292,7 @@ impl Host {
             self.sends_signal(&mut submitted, late);
             false
         };
+        let mut sends_cut = false;
         let prepared = std::time::Instant::now();
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
@@ -11347,7 +11348,18 @@ impl Host {
                 // Prepend coalesced `GRAPHICS` helper lists into this batch and
                 // shift group end indices accordingly.
                 if let Some(ref mut prelude) = prelude_sends {
+                    let send_count = prelude.lists.len();
                     prelude.prepend_into(&mut lists, &mut ends);
+                    if defer_sends_signal
+                        && crate::queues::async_compute()
+                        && crate::queues::dep_sched()
+                        && let Some(cut) = crate::queues::sends_boundary(true, send_count, lists.len())
+                    {
+                        ends.push(cut);
+                        ends.sort_unstable();
+                        ends.dedup();
+                        sends_cut = true;
+                    }
                 }
                 // A group that would end with the submission's last list
                 // is the submission itself.
@@ -11372,7 +11384,7 @@ impl Host {
             ends.clear();
             SUBMIT_ENDS.set(ends);
             crate::submitzones::to(crate::submitzones::Place::After);
-            let (marks, fence) = match signalled {
+            let (mut marks, fence) = match signalled {
                 Ok(sent) => sent,
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
@@ -11382,6 +11394,9 @@ impl Host {
             if defer_sends_signal {
                 let mark = marks.first().copied().unwrap_or(fence);
                 self.sends_at.store(mark, Ordering::Release);
+            }
+            if sends_cut {
+                marks.remove(0);
             }
             let mut closed: Vec<Closed> = Vec::new();
             let mut backs = Vec::new();
@@ -12196,7 +12211,7 @@ impl HostList {
         self.gpu_work.store(GPU_EMPTY, Ordering::Relaxed);
         let dirty = self.dirty.swap(0, Ordering::Relaxed);
         if dirty & DIRTY_SYNCED_TWIN != 0 {
-            *self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
         if dirty & DIRTY_BARRIER_BATCHES != 0 {
             self.barrier_batches.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -12610,7 +12625,8 @@ impl HostList {
         );
         if let Some(sync) = sync
             && self.gpu_work.load(Ordering::Relaxed) == GPU_TWIN_SYNCED
-            && self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|old| old.covers(sync))
+            && twin_versioning()
+            && self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()).covers(sync)
         {
             return false;
         }
@@ -12632,7 +12648,7 @@ impl HostList {
         self.own_use(&twin.colour, UNORDERED_ACCESS);
         if copied && sync.is_some() {
             self.mark_dirty(DIRTY_SYNCED_TWIN);
-            *self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()) = sync;
+            self.synced_twin.lock().unwrap_or_else(|e| e.into_inner()).record(sync);
             self.gpu_work.store(GPU_TWIN_SYNCED, Ordering::Relaxed);
         }
         true
@@ -17514,6 +17530,48 @@ impl TwinSync {
     }
 }
 
+/// `LARP_TWIN_VERSIONING` defaults on. Track up to eight independent depth/twin
+/// regions per recording so unrelated pairs do not force another full copy.
+fn twin_versioning() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !matches!(
+        std::env::var("LARP_TWIN_VERSIONING").ok().as_deref().map(str::trim),
+        Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO")
+    ))
+}
+
+#[derive(Default, Debug, Clone)]
+struct TwinSyncTracker {
+    entries: Vec<TwinSync>,
+}
+
+impl TwinSyncTracker {
+    const CAP: usize = 8;
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn covers(&self, next: TwinSync) -> bool {
+        self.entries.iter().any(|entry| entry.covers(next))
+    }
+
+    fn record(&mut self, entry: TwinSync) {
+        if let Some(old) = self
+            .entries
+            .iter_mut()
+            .find(|old| old.depth == entry.depth && old.colour == entry.colour)
+        {
+            *old = entry;
+            return;
+        }
+        if self.entries.len() >= Self::CAP {
+            self.entries.remove(0);
+        }
+        self.entries.push(entry);
+    }
+}
+
 fn queue_barriers<T>(work: &mut Vec<PreludeWork<T>>, batches: Vec<crate::barriers::Batch>) {
     let mut previous_full = ends_in_full_wait(work);
     let keep = |batch: &crate::barriers::Batch| {
@@ -17721,6 +17779,18 @@ mod group_plan_tests {
             ]
         );
         assert!(plan_group_actions(&[]).next().is_none());
+    }
+
+    #[test]
+    fn twin_tracker_keeps_pairs_separate_and_caps_history() {
+        let mut tracker = TwinSyncTracker::default();
+        let shape = [2, 2, 1];
+        for i in 0..TwinSyncTracker::CAP + 2 {
+            tracker.record(TwinSync::for_copy(i + 1, i + 100, crate::barriers::WHOLE, shape, false).unwrap());
+        }
+        assert_eq!(tracker.entries.len(), TwinSyncTracker::CAP);
+        assert!(!tracker.covers(TwinSync::for_copy(1, 100, crate::barriers::WHOLE, shape, false).unwrap()));
+        assert!(tracker.covers(TwinSync::for_copy(3, 102, crate::barriers::WHOLE, shape, false).unwrap()));
     }
 }
 

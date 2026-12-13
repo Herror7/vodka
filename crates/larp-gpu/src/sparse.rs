@@ -450,6 +450,8 @@ struct Op {
 /// [`IDLE_US`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
 /// back once this submission has finished (and an ended buffer with it).
 pub(crate) fn send(host: &crate::host::Host) {
+    let pressure = crate::cardmem::pressure_level() != 0;
+    let idle_us = if pressure { 250_000 } else { IDLE_US };
     let urgent = URGENT.load(Ordering::Acquire);
     let now = if urgent {
         crate::host::now_us()
@@ -459,7 +461,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             return;
         }
         let now = crate::host::now_us();
-        if now < next {
+        if now < next.saturating_sub(IDLE_US - idle_us) {
             return;
         }
         now
@@ -491,8 +493,14 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
+        let sliced = !pressure && crate::perf_flags::sparse_slice();
+        let mut notices = 0usize;
         while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
+            if sliced && (notices >= 512 || unmaps.len() >= 64) {
+                break;
+            }
+            notices += 1;
+            if at.saturating_add(idle_us) > now {
                 break;
             }
             idle.pop_front();
@@ -526,7 +534,7 @@ pub(crate) fn send(host: &crate::host::Host) {
         }
         URGENT.store(!to_map.is_empty() || !dead.is_empty(), Ordering::Release);
         NEXT_IDLE_US.store(
-            idle.front().map_or(u64::MAX, |&(at, _, _)| at.saturating_add(IDLE_US)),
+            idle.front().map_or(u64::MAX, |&(at, _, _)| at.saturating_add(idle_us)),
             Ordering::Release,
         );
     }
