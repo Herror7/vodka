@@ -24,6 +24,11 @@ static ASKED: AtomicU8 = AtomicU8::new(Mode::Default as u8);
 static OUTPUT: AtomicU32 = AtomicU32::new(0);
 static EXTRA: AtomicU32 = AtomicU32::new(0);
 static LAST_REPORT: AtomicU32 = AtomicU32::new(0);
+// Consecutive presents where DLSS FG is enabled but paused with `no_inputs`
+// (2D map / pause UI). After 2 consecutive frames, raise the frame clock up to
+// `map_fps()` (default 60 FPS; `LARP_MAP_FPS=0` disables) so the map feels
+// smooth without affecting 3D gameplay.
+static NO_INPUTS_STREAK: AtomicU32 = AtomicU32::new(0);
 
 pub fn ask(mode: Mode) {
     let previous = ASKED.swap(mode as u8, Relaxed);
@@ -140,10 +145,44 @@ fn limited_interval(requested: Duration, millihz: u32, multiplier: u32) -> Durat
     requested.max(Duration::from_nanos(ns))
 }
 
+fn map_fps() -> u32 {
+    static FPS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *FPS.get_or_init(|| match std::env::var("LARP_MAP_FPS").ok().as_deref().map(str::trim) {
+        Some("0" | "off" | "OFF" | "false" | "FALSE") => 0,
+        Some(v) => v.parse::<u32>().ok().map_or(60, |n| n.min(240)),
+        None => 60,
+    })
+}
+
+/// Record whether DLSS frame generation is paused because the title presented
+/// a 2D-only screen (pause map / menus) without 3D inputs (`reason="no_inputs"`).
+pub(crate) fn no_inputs_paused(paused: bool) {
+    if paused {
+        let _ = NO_INPUTS_STREAK.fetch_update(Relaxed, Relaxed, |n| Some(n.saturating_add(1).min(4)));
+    } else {
+        NO_INPUTS_STREAK.store(0, Relaxed);
+    }
+}
+
+fn map_boosted_interval(title: Duration, streak: u32, target_fps: u32) -> Duration {
+    if streak >= 2 && target_fps > 0 {
+        let boosted = Duration::from_micros((1_000_000u64 + u64::from(target_fps) / 2) / u64::from(target_fps));
+        title.min(boosted)
+    } else {
+        title
+    }
+}
+
 /// Pace the title once per real frame. Generated pictures share its
 /// budget. Don't sleep a second time on the presenting or input thread.
 pub(crate) fn interval(title: Duration) -> Duration {
-    paced(title, EXTRA.load(Relaxed) + 1)
+    let extra = EXTRA.load(Relaxed);
+    let title = if extra == 0 {
+        map_boosted_interval(title, NO_INPUTS_STREAK.load(Relaxed), map_fps())
+    } else {
+        title
+    };
+    paced(title, extra + 1)
 }
 
 fn paced(step: Duration, multiplier: u32) -> Duration {
@@ -277,5 +316,18 @@ mod tests {
             limited_interval(title, 117_000, 2),
             Duration::from_nanos(17_094_018)
         );
+    }
+
+    #[test]
+    fn map_boost_raises_30fps_cap_to_60fps_only_after_two_no_inputs_frames() {
+        let thirty = Duration::from_micros(33_333);
+        let sixty = Duration::from_micros(16_667);
+        let ninety = Duration::from_micros(11_111);
+        assert_eq!(map_boosted_interval(thirty, 0, 60), thirty);
+        assert_eq!(map_boosted_interval(thirty, 1, 60), thirty);
+        assert_eq!(map_boosted_interval(thirty, 2, 60), sixty);
+        assert_eq!(map_boosted_interval(thirty, 2, 0), thirty);
+        // Never slows down a higher title cap.
+        assert_eq!(map_boosted_interval(ninety, 2, 60), ninety);
     }
 }
