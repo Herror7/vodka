@@ -4309,6 +4309,19 @@ impl State {
         ready
     }
 
+    /// Where `p` is the title's hair resolve, the tables of the hair's
+    /// colours it is about to read (`crate::hairtables`).
+    fn note_hair_tables(&self, p: &HostPipeline) {
+        if !p.stages.first().is_some_and(|s| crate::hairtables::resolves(&s.shader.hash)) {
+            return;
+        }
+        if let Some(&Root::Table(first)) = self.compute.first() {
+            crate::hairtables::note(crate::hairtables::VIEWS_AT.map(|at| {
+                self.heap_of(first + at).and_then(|_| crate::descriptor::view(first + at))
+            }));
+        }
+    }
+
     /// The bound heap holding `handle`.
     fn heap_of(&self, handle: u64) -> Option<&'static crate::descriptor::Heap> {
         self.heaps
@@ -5589,6 +5602,7 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
+        self.note_hair_tables(p);
         if !self.bind(list, p, true) {
             #[cfg(feature = "diagnostics")]
             my_counter_shard().failed(PrepPath::Direct, PrepFailure::Bind);
@@ -8644,6 +8658,9 @@ impl State {
                 p.compute, p.mesh, self.topology
             ));
             return false;
+        }
+        if kind == DISPATCH {
+            self.note_hair_tables(p);
         }
         let (arguments, len, count) = (records.address, records.bytes, records.counter);
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
