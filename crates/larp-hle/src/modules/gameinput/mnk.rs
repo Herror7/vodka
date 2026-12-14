@@ -520,9 +520,17 @@ pub(crate) fn aim_settings() -> Option<AimSettings> {
     load_bindings().map(|b| b.aim)
 }
 
-/// Vehicle driving and camera auto-center settings; `None` while mouse and keyboard is off.
+// Set only for a valid Enabled = 0 file. No keyboard polling or live
+// bindings store is needed for a controller-only camera preference.
+static PAD_CAMERA: OnceLock<AutoCenterMode> = OnceLock::new();
+
+fn pad_vehicle_settings(mode: AutoCenterMode) -> Option<VehicleSettings> {
+    // Auto without mouse movement and On both use the stock camera.
+    (mode == AutoCenterMode::Off).then_some(VehicleSettings { keyboard_driving: false, auto_center: mode })
+}
+
 pub(crate) fn vehicle_settings() -> Option<VehicleSettings> {
-    load_bindings().map(|b| b.vehicle)
+    load_bindings().map(|b| b.vehicle).or_else(|| PAD_CAMERA.get().copied().and_then(pad_vehicle_settings))
 }
 
 /// Surgical native-action bridge settings; `None` while mouse and keyboard is off.
@@ -1271,6 +1279,7 @@ fn store() -> Option<&'static LiveStore> {
             };
             match parse(&raw_text) {
                 Ok(b) if !b.enabled => {
+                    let _ = PAD_CAMERA.set(b.vehicle.auto_center);
                     tracing::info!(file = %path.display(), "mouse and keyboard: off (Enabled = 0 in bindings.ini)");
                     None
                 }
@@ -1657,7 +1666,7 @@ pub(crate) fn set_keyboard_driving(on: bool) -> Result<PathBuf, String> {
 }
 
 pub(crate) fn vehicle_auto_center_mode() -> AutoCenterMode {
-    load_bindings().map_or_else(AutoCenterMode::default, |b| b.vehicle.auto_center)
+    load_bindings().map_or_else(|| PAD_CAMERA.get().copied().unwrap_or_default(), |b| b.vehicle.auto_center)
 }
 
 pub(crate) fn set_vehicle_auto_center_mode(mode: AutoCenterMode) -> Result<PathBuf, String> {
@@ -2857,6 +2866,18 @@ mod tests {
         assert!(!parse("Enabled = 0").unwrap().enabled);
         for file in ["A = none", "Focus = off", "Headlights = H"] {
             assert!(parse(file).unwrap().buttons.is_empty());
+        }
+    }
+
+    #[test]
+    fn controller_only_camera_does_not_enable_keyboard_driving() {
+        let b = parse("Enabled = 0\nKeyboardDriving = 1\nVehicleAutoCenter = off").unwrap();
+        assert!(!b.enabled);
+        let cfg = pad_vehicle_settings(b.vehicle.auto_center).unwrap();
+        assert!(!cfg.keyboard_driving);
+        assert_eq!(cfg.auto_center, AutoCenterMode::Off);
+        for text in ["Enabled = 0", "Enabled = 0\nVehicleAutoCenter = on"] {
+            assert!(pad_vehicle_settings(parse(text).unwrap().vehicle.auto_center).is_none());
         }
     }
 

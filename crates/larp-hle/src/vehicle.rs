@@ -226,8 +226,8 @@ pub fn set_keyboard_driving(on: bool) {
     }
 }
 
-/// Installs vehicle seat + auto-center support when MnK (`bindings.ini`) is on
-/// and the image is build 1.0.2.1 (`blake3_hex`). Call before the title runs.
+/// Installs vehicle seat + auto-center support on build 1.0.2.1 for active
+/// keyboard controls or a controller-only camera override. Call before launch.
 pub fn install_for(blake3_hex: &str, base: usize) {
     let Some(cfg) = crate::modules::gameinput::mnk::vehicle_settings() else {
         return;
