@@ -1305,13 +1305,6 @@ pub struct Hooks {
     pub title_guards: Option<TitleGuards>,
 }
 
-/// A 5-byte direct `call rel32` instruction site in the title image.
-#[derive(Debug, Clone, Copy)]
-pub struct CallSite {
-    pub rva: usize,
-    pub bytes: [u8; 5],
-}
-
 /// Three places in the title's own code (`apps/larp` `hooks::title_guards`)
 /// where a race or a missing check stops it.
 #[derive(Debug, Clone, Copy)]
