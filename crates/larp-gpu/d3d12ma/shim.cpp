@@ -473,30 +473,46 @@ extern "C" void larp_d3d12ma_sparse(Heaps* heaps, UINT64 most, UINT64* sparse, U
     *count = 0;
     *free = 0;
     guarded([&]() -> HRESULT {
-        std::vector<std::pair<UINT64, ID3D12Heap*>> found;
-        UINT64 elsewhere = 0;
+        struct Candidate {
+            UINT64 taken;
+            ID3D12Heap* heap;
+            int pool;
+        };
+        std::vector<Candidate> found;
+        UINT64 elsewhere[5] = {};
+        bool has_sparse[5] = {};
         {
             std::lock_guard<std::mutex> g(heaps->lock);
             for (const auto& [heap, held] : heaps->taken) {
                 // A target's heap is in the map too; its pieces are never moved.
-                if (held.pool == 1) continue;
+                if (held.pool == 1 || held.pool < 0 || held.pool >= 5) continue;
                 const UINT64 taken = held.taken;
                 const UINT64 size = heaps->sizes[held.pool];
                 if (taken * 1000 <= size * most) {
                     growth();
-                    found.emplace_back(taken, heap);
+                    found.push_back(Candidate{ taken, heap, held.pool });
+                    has_sparse[held.pool] = true;
                 } else {
-                    elsewhere += size - (std::min)(taken, size);
+                    elsewhere[held.pool] += size - (std::min)(taken, size);
                 }
             }
         }
-        std::sort(found.begin(), found.end());
-        // Written only once the list is whole: a failure above leaves the empty answer.
-        for (const auto& [taken, heap] : found) {
-            if (*count == cap) break;
-            sparse[(*count)++] = reinterpret_cast<UINT64>(heap);
+        // Only count destination free space in pools that actually have a sparse heap
+        // to evacuate: free space in pool A cannot accept textures from pool B.
+        UINT64 usable_free = 0;
+        for (int p = 0; p < 5; ++p) {
+            if (p != 1 && has_sparse[p]) usable_free += elsewhere[p];
         }
-        *free = elsewhere;
+        std::sort(found.begin(), found.end(), [](const Candidate& a, const Candidate& b) {
+            return a.taken < b.taken || (a.taken == b.taken && a.heap < b.heap);
+        });
+        // Written only once the list is whole: a failure above leaves the empty answer.
+        for (const auto& c : found) {
+            if (usable_free > 0 && elsewhere[c.pool] == 0) continue;
+            if (*count == cap) break;
+            sparse[(*count)++] = reinterpret_cast<UINT64>(c.heap);
+        }
+        *free = usable_free;
         return S_OK;
     });
 }
@@ -536,7 +552,8 @@ static HRESULT relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old,
             auto was = heaps->taken.find(old_heap);
             const UINT64 there = at == heaps->taken.end() ? 0 : at->second.taken;
             const UINT64 here = was == heaps->taken.end() ? 0 : was->second.taken;
-            denser = there >= here;
+            // Strictly denser and non-empty: prevents equal-heap ping-pong and waking empty retained blocks.
+            denser = there > here && there > 0;
         }
     } catch (...) {
         // Nothing holds the allocation yet.
@@ -575,5 +592,19 @@ extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes) 
         pool->GetStatistics(&s);
         *count += s.BlockCount;
         *bytes += s.BlockBytes;
+    }
+}
+
+// Block and allocation bytes across only the compactable non-target pools (excluding pool 1,
+// RT/DS targets, whose textures are never moved).
+extern "C" void larp_d3d12ma_compactable_bytes(Heaps* heaps, UINT64* pooled, UINT64* taken) {
+    *pooled = 0;
+    *taken = 0;
+    for (int i = 0; i < 5; ++i) {
+        if (i == 1) continue;
+        D3D12MA::Statistics s = {};
+        heaps->pools[i]->GetStatistics(&s);
+        *pooled += s.BlockBytes;
+        *taken += s.AllocationBytes;
     }
 }
