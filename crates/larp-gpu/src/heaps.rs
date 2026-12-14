@@ -522,7 +522,7 @@ fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
         if !h.empty() {
             return;
         }
-        if kind == Kind::Card || retain {
+        if kind.on_card() || retain {
             h.empty_since = Some(crate::host::now_ms());
         }
         if retain && pool.heaps.iter().flatten().filter(|h| h.empty()).count() <= UPLOAD_LIMIT {
@@ -546,25 +546,49 @@ fn release(kind: Kind, released: Option<Heap>) {
     }
 }
 
-fn spare_idle(empty_since: Option<u64>, now: u64) -> bool {
-    empty_since.is_some_and(|since| now.saturating_sub(since) >= SPARE_IDLE_MS)
+/// Shorter idle threshold for empty card heaps once VRAM exceeds the OS budget.
+const OVER_BUDGET_IDLE_MS: u64 = 1_000;
+
+fn spare_idle_for(empty_since: Option<u64>, now: u64, idle_ms: u64) -> bool {
+    empty_since.is_some_and(|since| now.saturating_sub(since) >= idle_ms)
 }
 
-/// Releases a cold, fully empty DEFAULT heap under local memory pressure.
-/// The pool lock covers the age check and removal, so a racing allocation
-/// either gets the heap and clears its age or searches for another one.
+#[cfg(test)]
+fn spare_idle(empty_since: Option<u64>, now: u64) -> bool {
+    spare_idle_for(empty_since, now, SPARE_IDLE_MS)
+}
+
+/// Releases cold, fully empty DEFAULT heaps (`Card` and `CardTilesFixed`)
+/// under local memory pressure. The pool lock covers the age check and
+/// removal, so a racing allocation either gets the heap and clears its age
+/// or searches for another one.
 pub(crate) fn trim_idle_card_spare() {
-    if !crate::cardmem::tight_budget() || !crate::cardmem::figures().is_some_and(|f| f.used >= f.target()) {
+    let Some(f) = crate::cardmem::figures() else { return };
+    let over_budget = f.used > f.budget;
+    if !over_budget && (!crate::cardmem::tight_budget() || f.used < f.target()) {
         return;
     }
     let now = crate::host::now_ms();
-    let released = {
+    let idle_ms = if over_budget { OVER_BUDGET_IDLE_MS } else { SPARE_IDLE_MS };
+    let mut released: Vec<(Kind, Heap)> = Vec::new();
+    {
         let mut pools = pools();
-        pools[Kind::Card as usize].heaps.iter_mut()
-            .find(|h| h.as_ref().is_some_and(|h| spare_idle(h.empty_since, now)))
-            .and_then(Option::take)
-    };
-    release(Kind::Card, released);
+        for kind in [Kind::Card, Kind::CardTilesFixed] {
+            for slot in &mut pools[kind as usize].heaps {
+                if slot.as_ref().is_some_and(|h| spare_idle_for(h.empty_since, now, idle_ms))
+                    && let Some(h) = slot.take()
+                {
+                    released.push((kind, h));
+                    if !over_budget {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    for (kind, h) in released {
+        release(kind, Some(h));
+    }
 }
 
 #[cfg(test)]
@@ -631,6 +655,8 @@ mod tests {
         assert!(!spare_idle(Some(1_000), 1_000 + SPARE_IDLE_MS - 1));
         assert!(spare_idle(Some(1_000), 1_000 + SPARE_IDLE_MS));
         assert!(!spare_idle(Some(6_001), 6_001));
+        assert!(!spare_idle_for(Some(1_000), 1_000 + OVER_BUDGET_IDLE_MS - 1, OVER_BUDGET_IDLE_MS));
+        assert!(spare_idle_for(Some(1_000), 1_000 + OVER_BUDGET_IDLE_MS, OVER_BUDGET_IDLE_MS));
     }
 
     #[test]

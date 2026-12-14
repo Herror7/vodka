@@ -42,6 +42,9 @@ const LARGEST: u64 = 1 << 20;
 const ALIGN: u64 = 1 << 16;
 /// What the heaps kept may hold past twice the copies alive.
 const SLACK: u64 = 64 << 20;
+/// Tighter slack for small-VRAM cards (`cardmem::tight_budget`), avoiding
+/// pinning extra 16 MiB slab heaps when local VRAM is tight.
+const TIGHT_SLACK: u64 = 16 << 20;
 
 /// The bytes of copies placed and alive, and of the heaps that hold them
 /// (with the one placed in now).
@@ -91,13 +94,13 @@ fn fit(next: u64, size: u64) -> Option<(u64, u64)> {
 }
 
 /// Whether one more heap may be made for a copy of `size` bytes, with
-/// `live` bytes of copies alive and `kept` bytes of heaps kept.
-fn may_grow(live: u64, kept: u64, size: u64) -> bool {
+/// `live` bytes of copies alive, `kept` bytes of heaps kept, and `slack`.
+fn may_grow_with_slack(live: u64, kept: u64, size: u64, slack: u64) -> bool {
     kept.saturating_add(HEAP)
         <= live
             .saturating_add(size)
             .saturating_mul(2)
-            .saturating_add(SLACK)
+            .saturating_add(slack)
 }
 
 /// The heap placed in now, and its next free offset.
@@ -118,7 +121,18 @@ impl<H: Clone> Slabs<H> {
     /// A heap and an offset in it, never placed before, for a buffer of
     /// `size` bytes, made by `make` if the last does not hold it; `None`
     /// for a copy to commit on its own.
+    #[cfg(test)]
     fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
+        self.place_with(size, true, SLACK, make)
+    }
+
+    fn place_with(
+        &mut self,
+        size: u64,
+        allow_grow: bool,
+        slack: u64,
+        make: impl FnOnce() -> Option<H>,
+    ) -> Option<(H, u64, Placed)> {
         if size == 0 || size > LARGEST {
             return None;
         }
@@ -137,7 +151,7 @@ impl<H: Clone> Slabs<H> {
         }
         // The last heap is let go here: the copies in it hold it.
         self.now = None;
-        if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
+        if !allow_grow || !may_grow_with_slack(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes, slack) {
             return None;
         }
         let heap = make()?;
@@ -176,9 +190,19 @@ fn enabled() -> bool {
 
 /// A fresh range for an owned copy, or None to commit on its own.
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
-    place_owned(&SLABS, size, enabled(), || make(false))
+    if !enabled() {
+        return None;
+    }
+    let tight = crate::cardmem::tight_budget();
+    let allow_grow = !(tight && crate::cardmem::figures().is_some_and(|f| f.used >= f.target()));
+    let slack = if tight { TIGHT_SLACK } else { SLACK };
+    SLABS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .place_with(size, allow_grow, slack, || make(false))
 }
 
+#[cfg(test)]
 fn place_owned<H: Clone>(
     slabs: &Mutex<Slabs<H>>,
     size: u64,
@@ -404,5 +428,24 @@ mod tests {
             placed > 0 && committed > 0,
             "placed {placed} committed {committed}"
         );
+    }
+
+    #[test]
+    fn over_target_reuses_current_slab_without_growing_a_new_one() {
+        let c = counts();
+        let mut slabs = Slabs::<u32> { counts: c, now: None };
+        let a = slabs.place_with(LARGEST, true, TIGHT_SLACK, || Some(1)).unwrap();
+        // Existing slab still has space even when growth is disallowed.
+        let b = slabs.place_with(LARGEST, false, TIGHT_SLACK, || unreachable!()).unwrap();
+        assert_eq!((a.0, b.0), (1, 1));
+        // Fill the rest of the first slab, then verify no new slab is created.
+        let mut rest = Vec::new();
+        for _ in 0..((HEAP / LARGEST) - 2) {
+            rest.push(slabs.place_with(LARGEST, false, TIGHT_SLACK, || unreachable!()).unwrap());
+        }
+        assert!(slabs.place_with(LARGEST, false, TIGHT_SLACK, || unreachable!()).is_none());
+        assert_eq!(c.kept.load(Relaxed), HEAP);
+        drop((a, b, rest));
+        assert_eq!(c.kept.load(Relaxed), 0);
     }
 }
