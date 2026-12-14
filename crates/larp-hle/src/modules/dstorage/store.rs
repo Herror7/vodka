@@ -75,7 +75,7 @@ const LOADING: u8 = 1;
 const READY: u8 = 2;
 const FAILED: u8 = 3;
 
-// Counts since the last report (the last two are the store's size).
+// Counts since the last report and the current end of the data file.
 static HITS: AtomicU64 = AtomicU64::new(0);
 static HIT_BYTES: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
@@ -88,7 +88,6 @@ static STORED_BYTES: AtomicU64 = AtomicU64::new(0);
 static DUPLICATES: AtomicU64 = AtomicU64::new(0);
 static CHECKED: AtomicU64 = AtomicU64::new(0);
 static DIFFERENT: AtomicU64 = AtomicU64::new(0);
-static ENTRIES: AtomicU64 = AtomicU64::new(0);
 static DATA_END: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
@@ -116,6 +115,10 @@ impl Hasher for KeyHasher {
     }
 }
 
+// Growing one large map stops all readers for the duration of the rehash.
+// Split by request key so only a fraction of the index moves at a time.
+const SHARD_BITS: u32 = 4;
+const INDEX_SHARDS: usize = 1 << SHARD_BITS;
 type IndexMap = HashMap<Key, Loc, BuildHasherDefault<KeyHasher>>;
 
 struct Store {
@@ -123,7 +126,8 @@ struct Store {
     cap: u64,
     state: AtomicU8,
     /// By the exact 48-byte request key: where the entry's data record is.
-    index: RwLock<IndexMap>,
+    index: [RwLock<IndexMap>; INDEX_SHARDS],
+    entries: AtomicU64,
     queue: Mutex<VecDeque<Entry>>,
     wake: Condvar,
     writing: AtomicBool,
@@ -139,7 +143,8 @@ impl Store {
             data: dir.join("data.bin"),
             cap,
             state: AtomicU8::new(LOADING),
-            index: RwLock::new(IndexMap::default()),
+            index: std::array::from_fn(|_| RwLock::new(IndexMap::default())),
+            entries: AtomicU64::new(0),
             queue: Mutex::new(VecDeque::new()),
             wake: Condvar::new(),
             writing: AtomicBool::new(true),
@@ -148,6 +153,10 @@ impl Store {
             dropped: AtomicU64::new(0),
             over_cap: AtomicU64::new(0),
         }
+    }
+
+    fn shard(&self, key: &Key) -> &RwLock<IndexMap> {
+        &self.index[key.shard()]
     }
 
     fn stop_writing(&self) {
@@ -313,7 +322,9 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
     let data_len = data.metadata()?.len();
     let index_len = index.metadata()?.len();
     let whole = (index_len - HEADER) as usize / INDEX_RECORD;
-    let mut map = IndexMap::with_capacity_and_hasher(whole, Default::default());
+    let mut maps: [IndexMap; INDEX_SHARDS] = std::array::from_fn(|_| {
+        IndexMap::with_capacity_and_hasher(whole / INDEX_SHARDS, Default::default())
+    });
     let (mut data_end, mut bad) = (HEADER, 0u64);
     let mut chunk = vec![0u8; INDEX_CHUNK_RECORDS.min(whole.max(1)) * INDEX_RECORD];
     let mut remaining = whole;
@@ -340,7 +351,7 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
             }
             let key = Key(record[..KEY].try_into().unwrap_or([0; KEY]));
             // A later record of a key (one stored again after a bad read) wins.
-            map.insert(key, loc);
+            maps[key.shard()].insert(key, loc);
             data_end = data_end.max(loc.offset + loc.record_len());
         }
         remaining -= take;
@@ -353,11 +364,12 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
     if data_len > data_end {
         data.set_len(data_end)?;
     }
-    ENTRIES.store(map.len() as u64, Relaxed);
+    let entries: usize = maps.iter().map(IndexMap::len).sum();
+    store.entries.store(entries as u64, Relaxed);
     DATA_END.store(data_end, Relaxed);
     tracing::info!(
         dir = %dir.display(),
-        entries = map.len(),
+        entries,
         mb = data_end >> 20,
         cap_gb = store.cap >> 30,
         bad_records = bad,
@@ -365,7 +377,10 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
         unindexed_data_bytes = data_len - data_end,
         "dstorage store: read"
     );
-    *store.index.write().unwrap_or_else(|e| e.into_inner()) = map;
+    // Workers only consult the shards after open publishes READY.
+    for (shard, map) in store.index.iter().zip(maps) {
+        *shard.write().unwrap_or_else(|e| e.into_inner()) = map;
+    }
     Ok(Files {
         data,
         index,
@@ -390,7 +405,12 @@ fn append_entry(
     entry: &Entry,
     write_buf: &mut Vec<u8>,
 ) -> std::io::Result<WriteOutcome> {
-    if store.index.read().unwrap_or_else(|e| e.into_inner()).contains_key(&entry.key) {
+    let shard = store.shard(&entry.key);
+    if shard
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&entry.key)
+    {
         return Ok(WriteOutcome::Duplicate);
     }
     let bytes = &entry.bytes.data;
@@ -438,14 +458,14 @@ fn append_entry(
     }
     files.data_end += loc.record_len();
     files.index_end += INDEX_RECORD as u64;
-    let entries = {
-        let mut index = store.index.write().unwrap_or_else(|e| e.into_inner());
-        index.insert(entry.key, loc);
-        index.len()
-    };
+    {
+        let mut index = shard.write().unwrap_or_else(|e| e.into_inner());
+        if index.insert(entry.key, loc).is_none() {
+            store.entries.fetch_add(1, Relaxed);
+        }
+    }
     STORED.fetch_add(1, Relaxed);
     STORED_BYTES.fetch_add(u64::from(loc.len), Relaxed);
-    ENTRIES.store(entries as u64, Relaxed);
     DATA_END.store(files.data_end, Relaxed);
     Ok(WriteOutcome::Stored)
 }
@@ -538,6 +558,15 @@ impl Hash for Key {
 }
 
 impl Key {
+    fn shard(&self) -> usize {
+        // Mix the archive and offset before selecting the high bits, since
+        // requests from the same archive often have aligned offsets.
+        let path = u64::from_le_bytes(self.0[..8].try_into().unwrap());
+        let offset = u64::from_le_bytes(self.0[24..32].try_into().unwrap());
+        let hash = (path ^ offset).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        (hash >> (64 - SHARD_BITS)) as usize
+    }
+
     fn of(file: &FileId, request: &Request) -> Key {
         let mut key = [0u8; KEY];
         let decoding = request.options & (ZLIB | BCPACK);
@@ -694,7 +723,13 @@ impl Wanted<'_> {
     }
 
     fn get_from(&self, store: &Store) -> Option<Stored> {
-        let Some(loc) = store.index.read().unwrap_or_else(|e| e.into_inner()).get(&self.key).copied() else {
+        let shard = store.shard(&self.key);
+        let Some(loc) = shard
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.key)
+            .copied()
+        else {
             MISSES.fetch_add(1, Relaxed);
             return None;
         };
@@ -710,9 +745,10 @@ impl Wanted<'_> {
             }
             Err(Unread::Bad) => {
                 BAD.fetch_add(1, Relaxed);
-                let mut index = store.index.write().unwrap_or_else(|e| e.into_inner());
+                let mut index = shard.write().unwrap_or_else(|e| e.into_inner());
                 if index.get(&self.key) == Some(&loc) {
                     index.remove(&self.key);
+                    store.entries.fetch_sub(1, Relaxed);
                 }
                 None
             }
@@ -823,7 +859,7 @@ pub(crate) fn report() {
         take(&DUPLICATES),
         store.map_or(0, |s| take(&s.dropped)),
         store.map_or(0, |s| take(&s.over_cap)),
-        ENTRIES.load(Relaxed),
+        store.map_or(0, |s| s.entries.load(Relaxed)),
         DATA_END.load(Relaxed) as f64 / 1e9,
         take(&CHECKED),
         take(&DIFFERENT),
@@ -970,7 +1006,8 @@ mod tests {
             .collect();
 
         let e_small = make_entry(&file, 0x1000, &small);
-        let e_large = make_entry(&file, 0x2000, &large);
+        // Same archive and offset, but different sizes must remain distinct.
+        let e_large = make_entry(&file, 0x1000, &large);
         let mut write_buf = Vec::new();
         assert!(matches!(
             append_entry(&store, &mut files, &e_small, &mut write_buf).expect("write small"),
@@ -985,6 +1022,7 @@ mod tests {
             WriteOutcome::Stored
         ));
 
+        assert_eq!(store.entries.load(Relaxed), 2);
         let w_small = Wanted { key: e_small.key, file: &file };
         let w_large = Wanted { key: e_large.key, file: &file };
         assert_eq!(w_small.get_from(&store).expect("hit small").bytes(), small.as_slice());
@@ -1088,14 +1126,15 @@ mod tests {
         append_entry(&store, &mut files, &e_b, &mut write_buf).expect("write b");
 
         // Flip one byte inside `a`'s payload.
-        let loc_a = store.index.read().unwrap()[&e_a.key];
+        let loc_a = store.shard(&e_a.key).read().unwrap()[&e_a.key];
         let payload_at = loc_a.offset + (RECORD_HEAD + loc_a.path_len as usize) as u64;
         write_all_at(&files.data, &[0xFF], payload_at).expect("corrupt a");
 
         let w_a = Wanted { key: e_a.key, file: &file };
         let w_b = Wanted { key: e_b.key, file: &file };
         assert!(w_a.get_from(&store).is_none());
-        assert!(!store.index.read().unwrap().contains_key(&e_a.key));
+        assert!(!store.shard(&e_a.key).read().unwrap().contains_key(&e_a.key));
+        assert_eq!(store.entries.load(Relaxed), 1);
         assert_eq!(w_b.get_from(&store).expect("b intact").bytes(), b.as_slice());
     }
 
@@ -1118,7 +1157,13 @@ mod tests {
         }
         {
             let (store, mut files) = reopen();
-            assert!(store.index.read().unwrap().contains_key(&entry.key));
+            assert!(
+                store
+                    .shard(&entry.key)
+                    .read()
+                    .unwrap()
+                    .contains_key(&entry.key)
+            );
             assert!(wanted.get_from(&store).is_none());
             assert!(matches!(
                 append_entry(&store, &mut files, &entry, &mut buf).expect("replace damaged entry"),
@@ -1128,6 +1173,7 @@ mod tests {
         READER.with(|c| c.borrow_mut().open = None);
         {
             let (store, files) = reopen();
+            assert_eq!(store.entries.load(Relaxed), 1);
             assert_eq!(wanted.get_from(&store).expect("replacement wins").bytes(), &[0x42; 64]);
 
             // Both files agree with each other but belong to a different decoder.
@@ -1164,7 +1210,24 @@ mod tests {
 
         let reloaded = Store::new(&dir.0, 64 << 20);
         let _files = load(&reloaded, &dir.0).expect("reload store");
-        assert_eq!(reloaded.index.read().unwrap().len(), count);
+        assert_eq!(reloaded.entries.load(Relaxed), count as u64);
+        {
+            // A writer resizing one shard must not block hits in another,
+            // even for requests from the same archive.
+            let first = reloaded.shard(&keys[0]);
+            let _writer = first.write().unwrap();
+            let other = keys
+                .iter()
+                .find(|key| key.shard() != keys[0].shard())
+                .unwrap();
+            assert!(
+                reloaded
+                    .shard(other)
+                    .try_read()
+                    .unwrap()
+                    .contains_key(other)
+            );
+        }
         for &idx in &[0, INDEX_CHUNK_RECORDS - 1, INDEX_CHUNK_RECORDS, count - 1] {
             let w = Wanted { key: keys[idx], file: &file };
             let got = w.get_from(&reloaded).expect("entry present");
