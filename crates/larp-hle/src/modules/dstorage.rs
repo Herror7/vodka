@@ -1303,7 +1303,11 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     if let Some(result) = inflate_cache::serve(request) {
         let entry = result?;
         stats::timed(Phase::Write, || {
-            into_destination(request, into, size, |out| entry.fill(request, out))
+            into_destination(request, into, size, |out| {
+                let n = entry.fill(request, out)?;
+                crate::exitgame::patch_inflated(&mut out[..n]);
+                Ok(n)
+            })
         })?;
         return Ok(Served::Decoded);
     }
@@ -1337,6 +1341,9 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
             let n = unpack(request, bc, tables, &source, out)?;
             if let Some(wanted) = &wanted {
                 kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
+            }
+            if bc == 0 {
+                crate::exitgame::patch_inflated(&mut out[..n]);
             }
             Ok(n)
         })
