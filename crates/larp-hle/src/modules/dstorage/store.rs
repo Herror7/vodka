@@ -476,9 +476,9 @@ fn append_entry(
 }
 
 /// Appends a batch of entries to `files` and publishes them into `store.index`
-/// with one `index.bin` write and one exclusive `store.index.write()` lock per
-/// batch, preserving the exact on-disk format and crash-recovery ordering
-/// (`data.bin` records always land before their `index.bin` records).
+/// shards with one `index.bin` write per batch, preserving the exact on-disk
+/// format and crash-recovery ordering (`data.bin` records always land before
+/// their `index.bin` records).
 fn append_batch(
     store: &Store,
     files: &mut Files,
@@ -490,16 +490,17 @@ fn append_batch(
     let mut over_cap = 0u64;
     let mut oversized = 0u64;
     let mut pending: Vec<&Entry> = Vec::with_capacity(batch.len());
-    {
-        let index = store.index.read().unwrap_or_else(|e| e.into_inner());
-        for entry in batch {
-            if index.contains_key(&entry.key)
-                || pending.iter().any(|earlier| earlier.key == entry.key)
-            {
-                duplicates += 1;
-            } else {
-                pending.push(entry);
-            }
+    for entry in batch {
+        if store
+            .shard(&entry.key)
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&entry.key)
+            || pending.iter().any(|earlier| earlier.key == entry.key)
+        {
+            duplicates += 1;
+        } else {
+            pending.push(entry);
         }
     }
     if duplicates > 0 {
@@ -583,16 +584,23 @@ fn append_batch(
     files.data_end = next_data_end;
     files.index_end += index_buf.len() as u64;
     let stored_count = committed.len() as u64;
-    let entries = {
-        let mut index = store.index.write().unwrap_or_else(|e| e.into_inner());
-        for (key, loc) in committed {
-            index.insert(key, loc);
+    let mut added = 0u64;
+    for (key, loc) in committed {
+        if store
+            .shard(&key)
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, loc)
+            .is_none()
+        {
+            added += 1;
         }
-        index.len()
-    };
+    }
+    if added > 0 {
+        store.entries.fetch_add(added, Relaxed);
+    }
     STORED.fetch_add(stored_count, Relaxed);
     STORED_BYTES.fetch_add(stored_bytes, Relaxed);
-    ENTRIES.store(entries as u64, Relaxed);
     DATA_END.store(files.data_end, Relaxed);
     Ok(())
 }
@@ -1356,7 +1364,7 @@ mod tests {
         let mut write_buf = Vec::new();
         let mut index_buf = Vec::new();
         append_batch(&store, &mut files, &batch, &mut write_buf, &mut index_buf).expect("append batch");
-        assert_eq!(store.index.read().unwrap().len(), 2);
+        assert_eq!(store.entries.load(Relaxed), 2);
         assert_eq!(files.index_end, HEADER + 2 * INDEX_RECORD as u64);
 
         let w_a = Wanted { key: batch[0].key, file: &file };
