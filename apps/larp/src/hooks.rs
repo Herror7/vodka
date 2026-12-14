@@ -2374,16 +2374,25 @@ extern "system" fn budget_fit_hook(ctx: usize) -> u64 {
     ret
 }
 
-/// Detours `tex_stream_budget_fit` on builds we have `MipCounts::budget_fit` for when
-/// `LARP_MIP_CAP_MODE=peds|all|band3` is set (off by default unless requested).
-pub fn mip_budget_cap_fix(blake3_hex: &str, base: usize) {
-    let mode_str = std::env::var("LARP_MIP_CAP_MODE").ok();
-    let mode = match mode_str.as_deref() {
+fn parse_mip_cap_mode(raw: Option<&str>) -> usize {
+    match raw.map(str::trim) {
         Some("peds") => 1,
         Some("all") => 2,
         Some("band3") => 3,
         _ => 0,
-    };
+    }
+}
+
+fn parse_world_max_cap(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .map_or(3, |v| v.clamp(1, 3))
+}
+
+/// Detours `tex_stream_budget_fit` on builds we have `MipCounts::budget_fit` for when
+/// `LARP_MIP_CAP_MODE=peds|all|band3` is set (off by default unless requested).
+pub fn mip_budget_cap_fix(blake3_hex: &str, base: usize) {
+    let mode_str = std::env::var("LARP_MIP_CAP_MODE").ok();
+    let mode = parse_mip_cap_mode(mode_str.as_deref());
     if mode == 0 {
         return;
     }
@@ -2393,10 +2402,7 @@ pub fn mip_budget_cap_fix(blake3_hex: &str, base: usize) {
     let Some(fit) = m.budget_fit else {
         return;
     };
-    let world_max_cap = std::env::var("LARP_WORLD_MAX_CAP")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .map_or(3, |v| v.clamp(1, 3));
+    let world_max_cap = parse_world_max_cap(std::env::var("LARP_WORLD_MAX_CAP").ok().as_deref());
     let _ = BUDGET_FIT_STATE.set(BudgetFitState {
         base,
         fit,
@@ -3416,5 +3422,35 @@ mod backbuffer_budget_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod mip_budget_cap_tests {
+    use super::{parse_mip_cap_mode, parse_world_max_cap, write_cap};
+
+    #[test]
+    fn mip_cap_env_parsing_and_cap_bitfield_preservation() {
+        assert_eq!(parse_mip_cap_mode(None), 0);
+        assert_eq!(parse_mip_cap_mode(Some("")), 0);
+        assert_eq!(parse_mip_cap_mode(Some("off")), 0);
+        assert_eq!(parse_mip_cap_mode(Some("peds")), 1);
+        assert_eq!(parse_mip_cap_mode(Some("all")), 2);
+        assert_eq!(parse_mip_cap_mode(Some("band3")), 3);
+
+        assert_eq!(parse_world_max_cap(None), 3);
+        assert_eq!(parse_world_max_cap(Some("0")), 1);
+        assert_eq!(parse_world_max_cap(Some("2")), 2);
+        assert_eq!(parse_world_max_cap(Some("99")), 3);
+        assert_eq!(parse_world_max_cap(Some("bad")), 3);
+
+        // `write_cap` updates bits 1..=3 while preserving bit 0 and bits 4..=7.
+        let mut byte: u8 = 0b1010_0001;
+        let next = unsafe { write_cap(&mut byte, byte, 3) };
+        assert_eq!(next, 0b1010_0111);
+        assert_eq!(byte, 0b1010_0111);
+        let next2 = unsafe { write_cap(&mut byte, byte, 1) };
+        assert_eq!(next2, 0b1010_0011);
+        assert_eq!(byte, 0b1010_0011);
     }
 }

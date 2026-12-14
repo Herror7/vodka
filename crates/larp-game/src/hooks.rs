@@ -574,28 +574,6 @@ pub struct VideoPlanes {
 /// Mip streaming's decisions, for the diagnostics counts that follow each
 /// mip slot (`larp_gpu` `texevents` `mips`). Read in the title's code;
 /// a mip slot is named by the u16 at texinfo+6, the index into the slot array.
-/// `tex_stream_budget_fit` and its owner/texinfo table RVAs for opt-in
-/// ped mip-cap protection and world mip hysteresis (`LARP_MIP_CAP_MODE`).
-#[derive(Debug, Clone, Copy)]
-pub struct MipBudgetFit {
-    /// `tex_stream_budget_fit(ctx) -> u64`.
-    pub fit: Function,
-    /// `u32` active owner count (`owner_order` / `owners` length).
-    pub owner_count: usize,
-    /// `*const u32` priority-sorted owner ID array (`id = word & 0xFFFF`).
-    pub owner_order: usize,
-    /// `*mut u8` 16-byte owner records (`+0xD` desired band, `+0xE` cap byte).
-    pub owners: usize,
-    /// `usize` 16-byte owner-entry table (`slot_id` -> `tex_key` at `+4`).
-    pub owner_entries: usize,
-    /// `usize` 48-byte owner-node chain (`+0x20`/`+0x24` next, `+0x26` slot_id).
-    pub owner_nodes: usize,
-    /// `[usize; 256]` texinfo page pointer array indexed by `(tex_key >> 15) & 0xFF`.
-    pub texinfo_tables: usize,
-    /// `[usize; 256]` archive file pointer array (`+36` JOAAT `.ttpf` path hash).
-    pub archive_files: usize,
-}
-
 #[derive(Debug, Clone, Copy)]
 pub struct MipCounts {
     /// `tex_mip_job_add_entry_q(job, texinfo, target, prio) -> u32`: adds
@@ -668,6 +646,28 @@ pub struct MipCounts {
     pub mip_bias: usize,
     pub motion: usize,
     pub budget_fit: Option<MipBudgetFit>,
+}
+
+/// `tex_stream_budget_fit` and its owner/texinfo table RVAs for opt-in
+/// ped mip-cap protection and world mip hysteresis (`LARP_MIP_CAP_MODE`).
+#[derive(Debug, Clone, Copy)]
+pub struct MipBudgetFit {
+    /// `tex_stream_budget_fit(ctx) -> u64`.
+    pub fit: Function,
+    /// `u32` active owner count (`owner_order` / `owners` length).
+    pub owner_count: usize,
+    /// `*const u32` priority-sorted owner ID array (`id = word & 0xFFFF`).
+    pub owner_order: usize,
+    /// `*mut u8` 16-byte owner records (`+0xD` desired band, `+0xE` cap byte).
+    pub owners: usize,
+    /// `usize` 16-byte owner-entry table (`slot_id` -> `tex_key` at `+4`).
+    pub owner_entries: usize,
+    /// `usize` 48-byte owner-node chain (`+0x20`/`+0x24` next, `+0x26` slot_id).
+    pub owner_nodes: usize,
+    /// `[usize; 256]` texinfo page pointer array indexed by `(tex_key >> 15) & 0xFF`.
+    pub texinfo_tables: usize,
+    /// `[usize; 256]` archive file pointer array (`+36` JOAAT `.ttpf` path hash).
+    pub archive_files: usize,
 }
 
 /// The title's settings manager, through which the layer's settings
@@ -2490,5 +2490,18 @@ mod tests {
         assert_eq!(r.watermark, r.capacity + 0x12);
         assert_eq!(r.head_a, r.capacity + 0x14);
         assert_eq!(r.head_b, r.capacity + 0x16);
+    }
+
+    #[test]
+    fn mip_budget_fit_table_matches_retail_layout() {
+        let m = retail().mip_counts.unwrap();
+        let bf = m.budget_fit.unwrap();
+        assert_eq!(bf.fit.rva, 0x3E4_4840);
+        assert_eq!(bf.fit.entry, [0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57]);
+        assert!(bf.fit.rip_relative.is_empty());
+        assert_eq!(bf.owner_order, bf.owner_count + 4);
+        assert_eq!(bf.owners, bf.owner_order + 8);
+        assert_eq!(bf.owner_entries, bf.owners + 8);
+        assert_eq!(bf.owner_nodes, bf.owner_entries + 8);
     }
 }
