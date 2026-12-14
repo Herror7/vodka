@@ -3429,6 +3429,119 @@ fn install_population_group(
         .count()
 }
 
+/// The original of the load workers' pool phase and of the early constants upload.
+static POOL_PHASE: AtomicUsize = AtomicUsize::new(0);
+static EARLY_UPLOAD: AtomicUsize = AtomicUsize::new(0);
+/// One load worker at a time in the pool phase.
+static POOL_PHASE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+thread_local! {
+    /// This thread is inside the pool phase already (it called itself): no second lock.
+    static IN_POOL_PHASE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+extern "system" fn pool_phase(index: u32) {
+    // SAFETY: the phase as it was, with its one argument.
+    let original: extern "system" fn(u32) = unsafe { std::mem::transmute(POOL_PHASE.load(Ordering::Acquire)) };
+    if IN_POOL_PHASE.with(std::cell::Cell::get) {
+        return original(index);
+    }
+    let _one = POOL_PHASE_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    IN_POOL_PHASE.with(|c| c.set(true));
+    original(index);
+    IN_POOL_PHASE.with(|c| c.set(false));
+}
+
+/// Bounds no test passes (each minimum above its maximum), 16-byte aligned as the scan reads
+/// them: an object with no pointer is passed over as one out of view.
+#[repr(C, align(16))]
+struct Bounds([f32; 8]);
+static NO_BOUNDS: Bounds = Bounds([1.0, 1.0, 1.0, 1.0, -1.0, -1.0, -1.0, -1.0]);
+static NULL_BOUNDS_SAID: std::sync::Once = std::sync::Once::new();
+
+/// In place of the scan's call of the bounds getter (`object + 0x70`).
+extern "system" fn bounds_of(object: usize) -> usize {
+    if object == 0 {
+        NULL_BOUNDS_SAID.call_once(|| {
+            tracing::info!("entity scan: an object slot with no pointer passed over (the title would read address 0x70)");
+        });
+        return std::ptr::addr_of!(NO_BOUNDS) as usize;
+    }
+    object + 0x70
+}
+
+/// Where ring pool 1's base and state are (the image's base added), and whether both were seen
+/// set (it stays made).
+static RING_BASE_AT: AtomicUsize = AtomicUsize::new(0);
+static RING_STATE_AT: AtomicUsize = AtomicUsize::new(0);
+static RING_READY: AtomicBool = AtomicBool::new(false);
+static EARLY_SKIP_SAID: std::sync::Once = std::sync::Once::new();
+
+extern "system" fn early_upload(context: usize, table: usize, buffer: usize) -> usize {
+    // SAFETY: the upload as it was, with its three arguments.
+    let original: extern "system" fn(usize, usize, usize) -> usize =
+        unsafe { std::mem::transmute(EARLY_UPLOAD.load(Ordering::Acquire)) };
+    if table != 0 && buffer == 0 && !RING_READY.load(Ordering::Acquire) {
+        // SAFETY: two words of the title's image, read only.
+        let made = unsafe {
+            std::ptr::read_volatile(RING_BASE_AT.load(Ordering::Relaxed) as *const u64) != 0
+                && std::ptr::read_volatile(RING_STATE_AT.load(Ordering::Relaxed) as *const u64) != 0
+        };
+        if !made {
+            EARLY_SKIP_SAID.call_once(|| {
+                tracing::info!("constants: an upload before ring pool 1 is made left for the next frame (the title would stop on the empty pool)");
+            });
+            return 0;
+        }
+        RING_READY.store(true, Ordering::Release);
+    }
+    original(context, table, buffer)
+}
+
+/// Places the three guards of `larp_game::hooks::TitleGuards` in the image at `base`, if it is
+/// a build we have them for: the load workers' pool phase one at a time, the entity scan passing
+/// over a slot with no object, and the early constants upload waiting for its ring pool. Each
+/// is checked against the image's bytes first and placed or not on its own.
+/// `LARP_TITLE_GUARDS=0` places none. Call before the title runs.
+pub fn title_guards(blake3_hex: &str, base: usize) {
+    if std::env::var("LARP_TITLE_GUARDS").is_ok_and(|v| matches!(v.trim(), "0" | "off")) {
+        tracing::info!("title guards: off (LARP_TITLE_GUARDS=0)");
+        return;
+    }
+    let Some(g) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.title_guards.as_ref()) else {
+        tracing::warn!("hook: none for this build (title guards): the load race, the null entity and the early upload stay as the title has them");
+        return;
+    };
+    let mut placed = Vec::new();
+    let f = &g.pool_phase;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title code
+    // runs yet; `detour` compares the entry bytes first.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, pool_phase as *const () as usize, &POOL_PHASE) } {
+        Ok(()) => placed.push("load pool phase one worker at a time"),
+        Err(e) => tracing::warn!("hook: the load pool phase at title+{:#x} not placed: {e}", f.rva),
+    }
+    // SAFETY: five bytes of this exact image's code, read only.
+    let getter = unsafe { std::slice::from_raw_parts((base + g.bounds_getter) as *const u8, 5) };
+    if getter == g.bounds_getter_bytes {
+        // SAFETY: a direct call of this exact image (compared by `call_site`), to a getter whose
+        // bytes were compared above; the hook has its signature; no title code runs yet.
+        match unsafe { larp_loader::call_site(base + g.bounds_call.rva, &g.bounds_call.bytes, bounds_of as *const () as usize) } {
+            Ok(()) => placed.push("entity scan's null object"),
+            Err(e) => tracing::warn!("hook: the entity scan's bounds call at title+{:#x} not changed: {e}", g.bounds_call.rva),
+        }
+    } else {
+        tracing::warn!("hook: the entity bounds getter at title+{:#x} is not the code the table names", g.bounds_getter);
+    }
+    RING_BASE_AT.store(base + g.ring_base, Ordering::Relaxed);
+    RING_STATE_AT.store(base + g.ring_state, Ordering::Relaxed);
+    let f = &g.early_upload;
+    // SAFETY: as for the pool phase.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, early_upload as *const () as usize, &EARLY_UPLOAD) } {
+        Ok(()) => placed.push("early constants upload"),
+        Err(e) => tracing::warn!("hook: the early constants upload at title+{:#x} not placed: {e}", f.rva),
+    }
+    tracing::info!("title guards: {}", if placed.is_empty() { "none placed".to_owned() } else { placed.join(", ") });
+}
+
 /// Detours the title's population density getters in the image at `base` so
 /// the crowd and traffic density sliders adjust ambient spawns live (larpcity #2563).
 pub fn population(blake3_hex: &str, base: usize) {

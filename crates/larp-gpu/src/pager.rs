@@ -254,6 +254,19 @@ fn lower_categories() {
     );
 }
 
+/// A category budget under this stays the title's own when the pool's is lowered.
+const SMALL_CATEGORY: u64 = 64 << 20;
+
+/// The budget of a category whose title's own is `own_category`, with the pool's lowered from
+/// `own` to `asked`: in the same ratio, a multiple of 64 KiB, but a small one (under
+/// [`SMALL_CATEGORY`]) stays the title's.
+fn lowered_category(own_category: u64, asked: u64, own: u64) -> u64 {
+    if own_category < SMALL_CATEGORY || own == 0 {
+        return own_category;
+    }
+    ((u128::from(own_category) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF
+}
+
 /// Lowers category targets without restricting the admission of required loads.
 /// Returns each category's old and new budget, or None for no reduction.
 ///
@@ -274,7 +287,7 @@ unsafe fn scale_categories(t: &Title, asked: u64) -> Option<[[u64; 2]; CATEGORIE
         // them before a hand-out.
         unsafe {
             c[0] = at.read_volatile();
-            c[1] = ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
+            c[1] = lowered_category(c[0], asked, own);
             at.write_volatile(c[1]);
         }
     }
@@ -1847,7 +1860,7 @@ mod tests {
             let changed = unsafe { scale_categories(&title, 2500 * MIB) }.unwrap();
             assert_eq!(categories, [
                 678232064, 63242240, 65863680, 52690944, 65863680,
-                10485760, 5242880, 10485760, 655360, 0,
+                16 * MIB, 8 * MIB, 16 * MIB, MIB, 0,
             ]);
             assert_eq!(changed[0], [1029 * MIB, categories[0]]);
             assert_eq!(t.budget(), 3977 * MIB);
@@ -1855,6 +1868,16 @@ mod tests {
             // reduced category targets. Its required loads must still fit.
             assert!(t.allows(3799 * MIB));
         });
+    }
+
+    #[test]
+    fn a_small_category_keeps_the_titles_budget() {
+        let mb = |n: u64| n << 20;
+        assert_eq!(super::lowered_category(mb(1029), mb(3000), mb(3977)), 0x3083_0000);
+        assert_eq!(super::lowered_category(mb(100), mb(3000), mb(3977)) >> 20, 75);
+        for small in [16, 8, 1, 0] {
+            assert_eq!(super::lowered_category(mb(small), mb(3000), mb(3977)), mb(small));
+        }
     }
 
     #[test]

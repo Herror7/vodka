@@ -616,6 +616,14 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
         crate::host::note_buffer(what, &made, size);
         return Some(made);
     }
+    committed(size, state, what)
+}
+
+/// A committed device-local buffer that shaders may write, starting in `state` ([`buffer`]'s
+/// way when no heap piece is had): its memory goes back to the card when it is released.
+#[track_caller]
+fn committed(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option<ID3D12Resource> {
+    let host = host()?;
     crate::made::at(what, size);
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
     let desc = D3D12_RESOURCE_DESC {
@@ -2441,6 +2449,165 @@ const ASIDE_MOST: usize = 16;
 /// [`BLOCK_CHUNK`]; its card range is its whole size, and one set aside costs no memory) where
 /// one can be made, else a whole one. `None` when no buffer could be made, or every one tried
 /// met the range.
+/// Whether the prebuilt structures the layer builds for a rehydrate are compacted
+/// ([`compact_prebuilt`]): built with `ALLOW_COMPACTION` when the title does not update them,
+/// and copied in the compacting mode into a range of their compacted size once the card has
+/// written it. `LARP_RT_COMPACT_PREBUILT=0` turns it off.
+fn compact_prebuilt_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_RT_COMPACT_PREBUILT").map_or(true, |v| v.trim() != "0");
+        tracing::info!(on, "host ray tracing: prebuilt structures compacted (LARP_RT_COMPACT_PREBUILT)");
+        on
+    })
+}
+
+/// Prebuilt structures compacted: how many, their bytes before and after.
+static PREBUILT_COMPACTED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The most prebuilt structures compacted ahead of one top-level build, so that a burst of
+/// rehydrates (a drawable streamed in) spreads its copies over a few builds.
+const COMPACT_MOST: usize = 64;
+
+/// Before a top-level build on `l`: each submitted prebuilt BLAS (a rehydrate's, in a [`Lease`])
+/// built with `ALLOW_COMPACTION` whose compacted size the card has written, at most 90% of its
+/// range, is copied in compacting mode into a smaller lease and published via [`Recordings`] so
+/// the top-level builds on `l` name the new range while earlier submissions keep the old slab
+/// alive until they retire.
+fn compact_prebuilt(ready: &Ready, l: &HostList, jobs: &[Job]) {
+    if !compact_prebuilt_on() {
+        return;
+    }
+    let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return };
+    let wanted: Vec<(u64, u64, u64)> = {
+        let guard = map_read();
+        let Some(m) = guard.as_ref() else { return };
+        let active = COPY_ACCESS.lock().unwrap_or_else(|e| e.into_inner());
+        m.iter()
+            .filter_map(|(&at, versions)| {
+                if !versions.pending.is_empty()
+                    || active.get(&at).is_some_and(|a| !a.writers.is_empty())
+                    || jobs.iter().any(|j| j.dest == at)
+                {
+                    return None;
+                }
+                let g = versions.submitted.as_ref()?;
+                if g.top || !g.compactable || g.lease.is_none() || ready.rt_host.keep_whole(g.updatable) {
+                    return None;
+                }
+                let n = g.compacted_size().filter(|&n| n * 10 <= g.size * 9)?;
+                Some((at, g.build, n))
+            })
+            .take(COMPACT_MOST)
+            .collect()
+    };
+    if wanted.is_empty() {
+        return;
+    }
+    let mut leased = Vec::with_capacity(wanted.len());
+    for (at, build, n) in wanted {
+        let Some(lease) = Lease::take(n).map(Arc::new) else { break };
+        leased.push((at, build, n, lease));
+    }
+    if leased.is_empty() {
+        return;
+    }
+    let mut copies: Vec<(u64, u64, ID3D12Resource, ID3D12Resource)> = Vec::new();
+    let mut recording = Recordings::default();
+    let mut access = ListAccess::new(l.id());
+    {
+        let mut guard = map();
+        let Some(m) = guard.as_mut() else { return };
+        let mut active = COPY_ACCESS.lock().unwrap_or_else(|e| e.into_inner());
+        for (at, build, n, lease) in leased {
+            let Some(versions) = m.get(&at) else { continue };
+            if !versions.pending.is_empty() {
+                continue;
+            }
+            let Some(old) = versions.submitted.as_ref().filter(|g| {
+                g.build == build && !g.top && g.compactable && g.lease.is_some()
+            }) else {
+                continue;
+            };
+            if !access.write(&mut active, at) {
+                continue;
+            }
+            let old = old.clone();
+            copies.push((lease.gpu, old.gpu, old.resource.clone(), lease.resource.clone()));
+            PREBUILT_COMPACTED[0].fetch_add(1, Ordering::Relaxed);
+            PREBUILT_COMPACTED[1].fetch_add(old.size, Ordering::Relaxed);
+            PREBUILT_COMPACTED[2].fetch_add(n, Ordering::Relaxed);
+            recording.prior.push(old.clone());
+            recording.put(
+                m,
+                at,
+                access.list,
+                Structure {
+                    resource: lease.resource.clone(),
+                    gpu: lease.gpu,
+                    size: n,
+                    lease: Some(lease),
+                    span: None,
+                    top: false,
+                    updatable: old.updatable,
+                    build_flags: old.build_flags,
+                    geom_sig: old.geom_sig,
+                    holds: None,
+                    range: old.range.clone(),
+                    ranges: None,
+                    compactable: false,
+                    compacted: None,
+                    refitted: old.refitted,
+                    updated: None,
+                },
+            );
+        }
+    }
+    if copies.is_empty() {
+        return;
+    }
+    l.hold(Box::new(access));
+    let mut before: Vec<ID3D12Resource> = Vec::new();
+    let mut after: Vec<ID3D12Resource> = Vec::new();
+    for (_, _, from, to) in &copies {
+        collect_build_resource(&mut before, from);
+        collect_build_resource(&mut before, to);
+        collect_build_resource(&mut after, to);
+    }
+    let ahead: Vec<D3D12_RESOURCE_BARRIER> = before.iter().map(pool_uav_barrier).collect();
+    let behind: Vec<D3D12_RESOURCE_BARRIER> = after.iter().map(pool_uav_barrier).collect();
+    l.flush_pending_barriers();
+    l.note_rt_write();
+    // SAFETY: an open list; every buffer named lives while the list holds `before` and `recording`.
+    unsafe {
+        l4.ResourceBarrier(&ahead);
+        for (to, from, _, _) in &copies {
+            l4.CopyRaytracingAccelerationStructure(
+                *to,
+                *from,
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT,
+            );
+        }
+        l4.ResourceBarrier(&behind);
+    }
+    l.hold(Box::new(before));
+    recording.attach(l);
+    static SAID_MS: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let said = SAID_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(said) >= 15_000
+        && SAID_MS.compare_exchange(said, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    {
+        let c = |i: usize| PREBUILT_COMPACTED[i].load(Ordering::Relaxed);
+        tracing::info!(
+            compacted = c(0),
+            from_mb = c(1) >> 20,
+            to_mb = c(2) >> 20,
+            "host ray tracing: prebuilt structures compacted since the start"
+        );
+    }
+}
+
 fn structure_buffer(size: u64, what: &'static str, reserved: bool) -> Option<(ID3D12Resource, Option<Arc<Sparse>>)> {
     const STATE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
     let mut aside = Vec::new();
@@ -2455,7 +2622,15 @@ fn structure_buffer(size: u64, what: &'static str, reserved: bool) -> Option<(ID
                 if reserved {
                     crate::sparse::whole(Class::Structures);
                 }
-                (buffer(size, STATE, what)?, None)
+                // Prebuilt structures' slabs live long and go whole once compacted structures
+                // leave them (`compact_prebuilt`): committed so their memory returns to the card
+                // instead of sitting as free space inside a shared frame-buffer heap.
+                let b = if !reserved && compact_prebuilt_on() {
+                    committed(size, STATE, what)
+                } else {
+                    buffer(size, STATE, what)
+                };
+                (b?, None)
             }
         };
         // SAFETY: a live buffer.
@@ -3293,6 +3468,10 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
         let _ = i;
         if let Some(mut job) = job(dest, d + 8) {
             job.flags &= !PERFORM_UPDATE;
+            // A structure the title does not update is compacted once built (`compact_prebuilt`).
+            if compact_prebuilt_on() && job.flags & ALLOW_UPDATE == 0 {
+                job.flags |= ALLOW_COMPACTION;
+            }
             size_job(ready, &mut job);
             #[cfg(feature = "diagnostics")]
             leaf_flags(&job, d, cpu as u64, i);
@@ -4351,6 +4530,11 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
     let done = crate::list::with_recording(list as crate::object::This, |l, state| {
         for (copy, at, len) in &copies {
             copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
+        }
+        // Prebuilt structures compacted ahead of the top levels built here (they name the new
+        // ranges).
+        if !rehydrate && jobs.iter().any(|j| j.top) {
+            compact_prebuilt(ready, l, &jobs);
         }
         let passes = record_jobs(ready, l, jobs, rehydrate);
         if passes {

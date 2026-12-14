@@ -2531,6 +2531,10 @@ fn write_told(at: usize, len: usize) {
     // Textures of the title's events (`crate::texevents`) there: counted, and
     // uploaded again.
     crate::texevents::ours(at, len);
+    // In the heap fed in the card's memory (a file or storage read, a title
+    // copy carried out in memory): the bytes go up to it too, as our own
+    // writes' do, or the card's copy keeps what was there before.
+    crate::heapfeed::layer_wrote(at, len);
 }
 
 /// [`writing`] and then our own write `write` into title memory `[at, at +

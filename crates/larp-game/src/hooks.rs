@@ -1302,6 +1302,40 @@ pub struct Hooks {
     /// The aim and speed vignette's two blocks (`apps/larp` `hooks.rs` `aim_vignette`).
     pub aim_vignette: Option<AimVignette>,
     pub population: Option<Population>,
+    pub title_guards: Option<TitleGuards>,
+}
+
+/// A 5-byte direct `call rel32` instruction site in the title image.
+#[derive(Debug, Clone, Copy)]
+pub struct CallSite {
+    pub rva: usize,
+    pub bytes: [u8; 5],
+}
+
+/// Three places in the title's own code (`apps/larp` `hooks::title_guards`)
+/// where a race or a missing check stops it.
+#[derive(Debug, Clone, Copy)]
+pub struct TitleGuards {
+    /// A pool phase the eight load workers run at once (`fn(index: u32)`,
+    /// no return): its bitset updates, table reads and zeroes are not
+    /// atomic, and a worker can free what another still reads. Run one
+    /// worker at a time.
+    pub pool_phase: Function,
+    /// The pool scan's call of the entity bounds getter (`lea rax,
+    /// [rcx+0x70]; ret`, at [`TitleGuards::bounds_getter`]), with the
+    /// object's pointer read from the slot unchecked: a slot whose pointer is
+    /// null while streaming out read address 0x70. The getter's own bytes are
+    /// checked before the call is changed.
+    pub bounds_call: CallSite,
+    pub bounds_getter: usize,
+    pub bounds_getter_bytes: [u8; 5],
+    /// The global constants upload (`fn(_, table, buffer)`), which the
+    /// loading screen can reach before ring pool 1 is made: with a table and
+    /// no buffer it takes ring space and stops (int3) on an empty pool.
+    pub early_upload: Function,
+    /// Ring pool 1's base and state, each 0 until the pool is made.
+    pub ring_base: usize,
+    pub ring_state: usize,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -2207,6 +2241,25 @@ const HOOKS: &[Hooks] = &[Hooks {
             entry: &[0xC5, 0xFA, 0x10, 0x05, 0x78, 0x16, 0x55, 0x05],
             rip_relative: &[4],
         },
+    }),
+    title_guards: Some(TitleGuards {
+        // push r15, r14, r13, r12, rsi, rdi, rbp, rbx; sub rsp, 48h.
+        pool_phase: Function {
+            rva: 0x524_7960,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x48],
+            rip_relative: &[],
+        },
+        bounds_call: CallSite { rva: 0x50E_7329, bytes: [0xE8, 0xE2, 0x02, 0x00, 0x00] },
+        bounds_getter: 0x50E_7610,
+        bounds_getter_bytes: [0x48, 0x8D, 0x41, 0x70, 0xC3],
+        // push r14, rsi, rdi, rbp, rbx; sub rsp, 70h.
+        early_upload: Function {
+            rva: 0x4E3_10F0,
+            entry: &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x70],
+            rip_relative: &[],
+        },
+        ring_base: 0x77A_E318,
+        ring_state: 0x77A_E348,
     }),
 }];
 
