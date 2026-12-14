@@ -1,0 +1,58 @@
+name: Build vodka.exe (Ultimate Pack v0.7.1)
+
+on:
+  push:
+    branches:
+      - custom/ultimate-v0.7.1
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-vodka:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Run full runtime unit test suite
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo test --locked -p larp-formats
+          cargo test --locked -p larp-shader --lib
+          cargo test --locked --lib -p larp-gpu
+          cargo test --locked --lib -p larp-hle
+
+      - name: Build release vodka.exe (x86-64-v3, Fat LTO)
+        env:
+          RUSTFLAGS: "-C target-cpu=x86-64-v3"
+          CARGO_PROFILE_RELEASE_LTO: "fat"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $commit = (git rev-parse --short=12 HEAD).Trim()
+          $stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss')
+          $env:VODKA_BUILD_ID = "$commit-$stamp"
+          cargo build --release --locked -p larp --target x86_64-pc-windows-msvc
+          $exe = "target\x86_64-pc-windows-msvc\release\vodka.exe"
+          if (-not (Test-Path $exe)) { throw "Missing $exe" }
+          New-Item -ItemType Directory -Force -Path dist-patch | Out-Null
+          Copy-Item $exe dist-patch\vodka.exe
+          $hash = (Get-FileHash dist-patch\vodka.exe -Algorithm SHA256).Hash
+          "$hash  vodka.exe" | Set-Content -Encoding ascii dist-patch\SHA256SUMS.txt
+          Write-Host "Built vodka.exe ($env:VODKA_BUILD_ID) SHA-256: $hash"
+
+      - name: Upload vodka.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vodka-exe-ultimate-v0.7.1
+          path: |
+            dist-patch/vodka.exe
+            dist-patch/SHA256SUMS.txt
+          retention-days: 14

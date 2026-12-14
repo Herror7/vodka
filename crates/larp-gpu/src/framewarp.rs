@@ -74,14 +74,14 @@ impl CameraTuning {
             value
                 .and_then(|v| v.trim().parse::<f64>().ok())
                 .filter(|v| v.is_finite())
-                .map_or(1.0, |v| v.clamp(0.0, 1.0))
+                .map_or(0.0, |v| v.clamp(0.0, 1.0))
         }
         Self { orbit: fraction(orbit), stick_pitch: fraction(stick_pitch) }
     }
 }
 
 /// Tunables (initialized once from `LARP_FRAME_WARP_*`, live-updatable).
-static WITH_FG: AtomicBool = AtomicBool::new(false);
+static WITH_FG: AtomicBool = AtomicBool::new(true);
 /// Default 1.9 deg keeps `nvngx_latewarp.dll` on its clean single-pass gather kernel (<2.0 deg).
 static MAX_DEG_BITS: AtomicU32 = AtomicU32::new(1.9f32.to_bits());
 static INPUT_DELAY_MS_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
@@ -216,7 +216,12 @@ pub(crate) fn generation_path(refused: bool) -> Option<WarpPath> {
     if !with_fg_active() {
         return None;
     }
-    let field = *FIELD.get_or_init(|| std::env::var("LARP_FRAME_WARP_FG_FIELD").is_ok_and(|v| v.trim() == "1"));
+    let field = *FIELD.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_FRAME_WARP_FG_FIELD").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "OFF" | "false" | "FALSE")
+        )
+    });
     WarpPath::for_generation(field, refused)
 }
 
