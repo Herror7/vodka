@@ -1,9 +1,9 @@
-name: Build vodka.exe (Ultimate Pack v0.7.1)
+name: Build vodka.exe (Ultimate Pack v0.7.2)
 
 on:
   push:
     branches:
-      - custom/ultimate-v0.7.1
+      - custom/ultimate-v0.7.2
   workflow_dispatch:
 
 permissions:
@@ -51,7 +51,7 @@ jobs:
       - name: Upload vodka.exe artifact
         uses: actions/upload-artifact@v4
         with:
-          name: vodka-exe-ultimate-v0.7.1
+          name: vodka-exe-ultimate-v0.7.2
           path: |
             dist-patch/vodka.exe
             dist-patch/SHA256SUMS.txt
