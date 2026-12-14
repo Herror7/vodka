@@ -1488,7 +1488,23 @@ fn until_made(p: &Pending, left: Duration) {
 
 /// The key of the quad mask variant of the pipeline with `key`.
 fn quad_key(key: &str) -> String {
-    blake3::hash(format!("{key} quad mask").as_bytes()).to_hex()[..32].to_owned()
+    with_quad_key(key, str::to_owned)
+}
+
+// History probes only need the key until the lookup returns. Keep both
+// the usual 32-byte base plus suffix and the hex digest on the stack.
+fn with_quad_key<T>(key: &str, use_key: impl FnOnce(&str) -> T) -> T {
+    const SUFFIX: &[u8] = b" quad mask";
+    let hash = if key.len() <= 32 {
+        let mut input = [0; 32 + SUFFIX.len()];
+        let len = key.len() + SUFFIX.len();
+        input[..key.len()].copy_from_slice(key.as_bytes());
+        input[key.len()..len].copy_from_slice(SUFFIX);
+        blake3::hash(&input[..len])
+    } else {
+        blake3::Hasher::new().update(key.as_bytes()).update(SUFFIX).finalize()
+    };
+    use_key(&hash.to_hex()[..32])
 }
 
 /// Title pipelines by key: the title's creation of one the list named
@@ -1592,7 +1608,7 @@ fn listed_quad_key<'a>(recorded: &[(&str, String)], p: &'a Pending) -> Cow<'a, s
 /// A quad draw also uses the base pipeline. Older histories may contain
 /// just the base in quad-pipelines.txt or just the variant's drawn key.
 fn drawn_history(key: &str, drawn: &HashSet<String>, quads: &HashSet<String>) -> (bool, bool) {
-    let variant = quads.contains(key) || drawn.contains(&quad_key(key));
+    let variant = quads.contains(key) || with_quad_key(key, |variant| drawn.contains(variant));
     (variant || drawn.contains(key), variant)
 }
 
@@ -3728,6 +3744,16 @@ mod tests {
         assert_eq!(live.preload_tier(), TIER_DRAWN);
         let variant = shared(Pending::quad_of(&prior));
         assert!(Arc::ptr_eq(&variant, &shared(Pending::quad_of(&live))));
+    }
+
+    #[test]
+    fn quad_history_matches_persisted_keys_across_the_stack_boundary() {
+        for base in ["", "short", "0123456789abcdef0123456789abcdef", "0123456789abcdef0123456789abcdef0"] {
+            let expected = blake3::hash(format!("{base} quad mask").as_bytes()).to_hex()[..32].to_owned();
+            assert_eq!(quad_key(base), expected);
+            let drawn = HashSet::from([expected]);
+            assert_eq!(drawn_history(base, &drawn, &HashSet::new()), (true, true));
+        }
     }
 
     #[test]
