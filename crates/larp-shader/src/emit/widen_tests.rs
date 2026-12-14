@@ -259,7 +259,8 @@ fn local_wave_body_skips_widening_inside_range_and_preserves_epilogue_exchange()
     let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
     let run = |range: Option<(usize, usize)>| {
         let _g = enter_lowering(Lowering { local_wave_body: range, ..Lowering::default() });
-        let (shader, _) = super::widen(&c, &native, &p, false).expect("widen");
+        let (form, _) = super::widen(&c, &native, &p, false).expect("widen");
+        let shader = form.shader;
         if let Ok(mut v) = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) {
             let mut copy = shader.dxil.clone();
             v.validate(&mut copy).expect("DXIL validation failed");
