@@ -167,8 +167,10 @@ pub(crate) struct Shadow {
     /// write-combined heap's buffers), and at which generation
     /// (`crate::finals`).
     held: crate::finals::Held,
-    /// Its place in a heap shared with other copies (`crate::ownedslab`).
-    slab: Option<crate::ownedslab::Placed>,
+    /// `buffer` is where a former copy was in the card's memory and holds its
+    /// bytes, not zeros (`crate::ownedslab`): what [`cleared`] clears it from,
+    /// if any, before its first use.
+    clear: Option<&'static ID3D12Resource>,
     pub(crate) place: crate::cardmem::placeline::Mark,
 }
 
@@ -2430,7 +2432,7 @@ impl Shadow {
             object_direct: None,
             readback: None,
             held: Default::default(),
-            slab: None,
+            clear: None,
             place: crate::cardmem::placeline::Mark::new(),
         }
     }
@@ -2468,8 +2470,9 @@ impl Shadow {
     /// where its host copies share memory (`crate::poolheap`): its bytes
     /// are then another resource's outside its own passes, as on the
     /// console, and it is not zeroed. Another copy of 1 MiB or less is
-    /// placed in a heap shared with other such copies, in a range never
-    /// placed before (`crate::ownedslab`), so it is still zeroed.
+    /// placed in a heap shared with other such copies (`crate::ownedslab`),
+    /// and cleared by [`cleared`] where a former copy was. Not a readback
+    /// object's copy: it is made on its own.
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
         let pooled = if window { None } else { crate::poolheap::buffer_where(start as usize, size) }.and_then(|place| {
@@ -2486,16 +2489,20 @@ impl Shadow {
             }
             buffer
         });
-        // Else placed with other copies (`crate::ownedslab`), zeroed as a
-        // committed buffer is.
-        let mut slab = None;
+        let taken = !window && crate::regions::in_taken(start as usize, len as usize);
+        let readback = if taken { crate::copyback::readbacks::of(start as usize, len as usize) } else { None };
+        // Else placed with other copies (`crate::ownedslab`). Not a readback
+        // object: its clearing and its bytes would go up in one list with
+        // nothing to order them (`Host::readback_up_send`).
+        let mut clear = None;
         let pooled = pooled.or_else(|| {
-            let (heap, offset, placed) = crate::ownedslab::place(size)?;
-            let buffer = host()?
-                .owned_title_buffer(size, Some((&heap, offset)))
-                .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
-            slab = Some(placed);
-            Some(buffer)
+            if readback.is_some() {
+                return None;
+            }
+            let host = host()?;
+            let made = crate::ownedslab::buffer(size, false, |heap, at| host.owned_title_buffer(size, Some((heap, at))))?;
+            clear = made.clear;
+            Some(made.buffer)
         });
         let buffer = match pooled {
             Some(buffer) => buffer,
@@ -2508,8 +2515,9 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.owned = true;
-        shadow.slab = slab;
-        shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
+        shadow.clear = clear;
+        shadow.taken = taken;
+        shadow.readback = readback;
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         if window {
@@ -2518,7 +2526,6 @@ impl Shadow {
         if shadow.taken {
             TAKEN_LIVE[0].fetch_add(1, Ordering::Relaxed);
             TAKEN_LIVE[1].fetch_add(size, Ordering::Relaxed);
-            shadow.readback = crate::copyback::readbacks::of(start as usize, len as usize);
         }
         tracing::trace!(
             start = format_args!("{start:#x}"),
@@ -2698,10 +2705,10 @@ impl Shadow {
         } else {
             None
         };
-        let (buffer, object_direct, slab) = match direct {
+        let (buffer, object_direct, clear) = match direct {
             Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), None),
             None => match crate::ownedslab::shadow_buffer(size, false) {
-                Some((buffer, placed)) => (buffer, None, Some(placed)),
+                Some(made) => (made.buffer, None, made.clear),
                 None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, None),
             },
         };
@@ -2713,7 +2720,7 @@ impl Shadow {
         shadow.owned = true;
         shadow.uploaded = Some(object);
         shadow.object_direct = object_direct;
-        shadow.slab = slab;
+        shadow.clear = clear;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         Some(shadow)
@@ -4760,6 +4767,30 @@ pub(crate) fn owned_sends_waiting() -> bool {
     OWNED_WAITING.load(Ordering::Acquire)
 }
 
+/// The copy just made, to be handed out: one placed where a former copy was
+/// in the card's memory ([`Shadow::clear`]) is cleared ahead of the next
+/// submission's lists, in the queue of its uploads and before any of them,
+/// from the zeros that came with its range ([`crate::ownedslab::Made`]; a
+/// send of them is a clone of that static buffer, which the caller retires
+/// as it does an upload buffer of its own). Called before another thread can
+/// find the copy. Adapted from VODKA #1441 (adwen-007, with Antoniazog493's
+/// owned-copy clearing design).
+fn cleared(copy: Shadow) -> Arc<Shadow> {
+    let copy = Arc::new(copy);
+    if let Some(zeros) = copy.clear {
+        let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        sends.sends.push(OwnedSend {
+            copy: copy.clone(),
+            upload: zeros.clone(),
+            offset: 0,
+            len: copy.len.next_multiple_of(1 << 16),
+            arena: None,
+        });
+        OWNED_WAITING.store(true, Ordering::Release);
+    }
+    copy
+}
+
 /// The uploads waiting, in the order they were made, taken by submission
 /// `number`: the caller copies each ahead of the submission's lists and
 /// retires the upload buffers of their own once they are on the queue. The
@@ -5454,8 +5485,8 @@ fn lookup(address: u64, len: u64, end: u64) -> Result<Option<Arc<Shadow>>, Uploa
         // Made with no lock held.
         let needs_card = matches!(plan, Plan::Uploaded(_) | Plan::Owned);
         let candidate = match plan {
-            Plan::Uploaded(object) => Shadow::uploaded_copy(object).map(Arc::new),
-            Plan::Owned => Shadow::owned_copy(key.0, bytes, false).map(Arc::new),
+            Plan::Uploaded(object) => Shadow::uploaded_copy(object).map(cleared),
+            Plan::Owned => Shadow::owned_copy(key.0, bytes, false).map(cleared),
             Plan::Fed(from, to) => fed_for(key.0, bytes, from, to)
                 .or_else(|| mirrored(key.0, bytes, false).map(Arc::new)),
             Plan::Mirrored => mirrored(key.0, bytes, false).map(Arc::new),
@@ -5670,18 +5701,20 @@ fn mirrored(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
     let size = len.next_multiple_of(1 << 16);
     let host = host()?;
     let mut spilled = false;
-    let mut slab = None;
     let make_host = || {
-        let placed = crate::ownedslab::shadow_buffer(size, true).and_then(|(buffer, place)| {
+        let placed = crate::ownedslab::shadow_buffer(size, true).and_then(|made| {
             let mut data = std::ptr::null_mut();
             // SAFETY: a fresh resource placed in the CPU-visible WRITE_BACK
-            // pool. A failed mapping drops the resource and its slab charge.
-            unsafe { buffer.Map(0, None, Some(&mut data)) }.ok()?;
+            // pool. A failed mapping drops the resource and its range.
+            unsafe { made.buffer.Map(0, None, Some(&mut data)) }.ok()?;
             if data.is_null() {
                 return None;
             }
-            slab = Some(place);
-            Some((buffer, data.cast::<u8>()))
+            if made.stale {
+                // SAFETY: `size` bytes mapped, and no other buffer is there.
+                unsafe { std::ptr::write_bytes(data.cast::<u8>(), 0, size as usize) };
+            }
+            Some((made.buffer, data.cast::<u8>()))
         });
         placed.or_else(|| host.shared_buffer(crate::hostmem::Pool::Copies, size))
     };
@@ -5724,7 +5757,6 @@ fn mirrored(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
     if card.is_none() && size < CARD_LEAST {
         SMALL[0].fetch_add(1, Ordering::Relaxed);
     }
-    shadow.slab = slab;
     shadow.card = card;
     if spilled {
         shadow.place.spilled();
@@ -6002,7 +6034,7 @@ fn make_window(
     // buffer and texture objects only).
     if crate::regions::owned(start as usize, len as usize) {
         crate::regions::refused(crate::regions::Refused::Window, address as usize, (end - address) as usize);
-        return Shadow::owned_copy(start, len, true).map(Arc::new);
+        return Shadow::owned_copy(start, len, true).map(cleared);
     }
     // Partly over a taken buffer (`crate::wcheap`): mirrored as any window,
     // its bytes there title memory's (counted, and said).
@@ -7529,5 +7561,70 @@ mod wide_chunk_tests {
             .expect("worker pool hung on follow-up batch after panic");
         handle2.join().expect("follow-up wrapper thread failed");
         assert_eq!(after.load(Ordering::Relaxed), 16);
+    }
+}
+
+#[cfg(test)]
+mod cleared_tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    /// `copies` (to, from, length) run on a queue of the test's and waited for.
+    fn run(host: &crate::host::Host, copies: &[(&ID3D12Resource, &ID3D12Resource, u64)]) {
+        // SAFETY: plain creation and calls on live objects, all held through the wait.
+        unsafe {
+            let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() };
+            let queue: ID3D12CommandQueue = host.device.CreateCommandQueue(&desc).unwrap();
+            let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).unwrap();
+            let list: ID3D12GraphicsCommandList =
+                host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None).unwrap();
+            for &(to, from, len) in copies {
+                list.CopyBufferRegion(to, 0, from, 0, len);
+            }
+            list.Close().unwrap();
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&list).unwrap())]);
+            queue.Signal(&fence, 1).unwrap();
+            // No event: returns once the fence is there.
+            fence.SetEventOnCompletion(1, Default::default()).unwrap();
+            host.device.GetDeviceRemovedReason().unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 host"]
+    fn a_copy_placed_where_a_former_one_was_is_sent_zeros_first() {
+        const LEN: u64 = 1 << 16;
+        let _one = crate::ownedslab::HOST_SLAB_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let host = crate::host::host().expect("a host");
+        let (up, data) = host.shared_buffer(crate::hostmem::Pool::Copies, LEN).unwrap();
+        let (back, seen) = host.shared_buffer(crate::hostmem::Pool::Copies, LEN).unwrap();
+        // SAFETY: the buffers' mappings, `LEN` bytes each, read once the copies have run.
+        let seen = || unsafe { std::slice::from_raw_parts(seen, LEN as usize) };
+        // SAFETY: the mapping of `up`, `LEN` bytes.
+        unsafe { std::ptr::write_bytes(data, 0xAB, LEN as usize) };
+
+        let first = cleared(Shadow::owned_copy(0x7000_0000, LEN, false).unwrap());
+        // A range another test gave back may be placed again: its clearing
+        // is queued; a new range is zeroed already.
+        assert_eq!(first.clear.is_some(), owned_sends_waiting());
+        drop(owned_sends(0));
+        let at = first.gpu;
+        run(host, &[(&first.buffer, &up, LEN)]);
+        drop(first);
+
+        // Its range again, with what the former copy left there.
+        let again = cleared(Shadow::owned_copy(0x7100_0000, LEN, false).unwrap());
+        assert!(again.clear.is_some() && again.gpu == at);
+        run(host, &[(&back, &again.buffer, LEN)]);
+        assert!(seen().iter().all(|&b| b == 0xAB));
+
+        // What goes ahead of the next submission clears it.
+        let sends = owned_sends(1);
+        let copies: Vec<_> = sends.iter().map(|s| (&s.copy.buffer, &s.upload, s.len)).collect();
+        assert_eq!(copies.len(), 1);
+        run(host, &copies);
+        run(host, &[(&back, &again.buffer, LEN)]);
+        assert!(seen().iter().all(|&b| b == 0));
     }
 }
