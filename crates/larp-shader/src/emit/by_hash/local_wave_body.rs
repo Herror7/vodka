@@ -27,7 +27,12 @@
     // causing severe NVIDIA ptxas register spilling (~65.9 ms on RTX 3080 Ti in close-up hair
     // scenes). Keeping `[from, to)` wave-local drops the shader to ~1.1 ms (~58x faster) with
     // zero body barriers while preserving exact 64-lane `WaveWide` execution for the epilogue.
-    (0x0a5ecfee6b79e13b, 0x1138, 0x7040), // CS_GenerateShadowMasks_HairOnly
-    (0xbc76_c37f_9fa3_672b, 0x1108, 0x7010), // CS_GenerateShadowMasks
-    (0x12b0_005a_30bc_18a9, 0x12a0, 0x6fb0), // CS_GenerateShadowMasks_Raytraced
+    // Both bounds sit on exact basic-block start offsets: `[from, to)` starts at the block
+    // entering the light loop (`0x10b0` after `0x10ac: s_cbranch_scc1`, `0x1080` after `0x107c`,
+    // `0x1250` after `0x124c: s_cbranch_scc0`) and ends at the epilogue reconvergence block
+    // (`0x7048` / `0x7018` / `0x6fb8`). Every cross-lane op checks its block's start offset so
+    // all instructions and ballots in a basic block are classified identically.
+    (0x0a5ecfee6b79e13b, 0x10b0, 0x7048), // CS_GenerateShadowMasks_HairOnly
+    (0xbc76_c37f_9fa3_672b, 0x1080, 0x7018), // CS_GenerateShadowMasks
+    (0x12b0_005a_30bc_18a9, 0x1250, 0x6fb8), // CS_GenerateShadowMasks_Raytraced
 ]
