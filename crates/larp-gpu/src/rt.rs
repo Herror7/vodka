@@ -2590,7 +2590,9 @@ fn compact_prebuilt(ready: &Ready, l: &HostList, jobs: &[Job]) {
         }
         l4.ResourceBarrier(&behind);
     }
-    l.hold(Box::new(before));
+    for r in &before {
+        l.keep(r);
+    }
     recording.attach(l);
     static SAID_MS: AtomicU64 = AtomicU64::new(0);
     let now = crate::host::now_ms();
