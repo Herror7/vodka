@@ -1968,6 +1968,7 @@ fn streamline_frame(
         );
     }
     if count == 0 {
+        crate::display_sync::no_inputs_paused(false);
         return false;
     }
     TITLE_FRAMES.fetch_add(1, Relaxed);
@@ -1981,6 +1982,7 @@ fn streamline_frame(
     static SL_WAS_ON: AtomicBool = AtomicBool::new(false);
     let off = |earlier: &mut Option<View>, counter: &AtomicU64, reason: &'static str| {
         crate::display_sync::generated(0);
+        crate::display_sync::no_inputs_paused(reason == "no_inputs");
         counter.fetch_add(1, Relaxed);
         SL_PRESENTS.store(0, Relaxed);
         *earlier = None;
@@ -1994,6 +1996,7 @@ fn streamline_frame(
         return off(&mut earlier, &STEPPED_ASIDE, "plain");
     }
     let Some(inputs) = inputs else { return off(&mut earlier, &NO_INPUTS, "no_inputs") };
+    crate::display_sync::no_inputs_paused(false);
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
         return off(&mut earlier, &NO_CAMERA, "no_camera");
     };
