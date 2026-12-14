@@ -13622,6 +13622,15 @@ impl HostList {
         deferred.copies.push(Step::Fill(dst as usize, src as usize, len, from));
     }
 
+    /// As [`Self::defer_fill`], but done now: for title memory the title
+    /// writes again before the list is submitted (`crate::hairtables`).
+    pub(crate) fn fill_now(&self, dst: *mut u8, src: *const u8, len: usize) {
+        let src = crate::pieces::readable(src as u64, len as u64, crate::pieces::Reader::Fill) as *const u8;
+        // Read as the step at submission reads it.
+        let _read = crate::safecopy::step();
+        copy_mapped(dst, src, len, false);
+    }
+
     /// Diagnostics: a bind of `pipeline` names `size` bytes of constants at
     /// title address `address` that the card reads in the heap view
     /// (`crate::constcheck`).
