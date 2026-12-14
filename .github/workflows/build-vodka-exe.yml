@@ -50,11 +50,67 @@ jobs:
           "$hash  vodka.exe" | Set-Content -Encoding ascii dist-patch\SHA256SUMS.txt
           Write-Host "Built vodka.exe ($env:VODKA_BUILD_ID) SHA-256: $hash"
 
+      - name: Compile optional color-balance post-process shaders (7c649c422f6208e4)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $kits = 'C:\Program Files (x86)\Windows Kits\10\bin'
+          $dxc = Get-ChildItem -Path $kits -Directory -ErrorAction SilentlyContinue |
+            Sort-Object Name -Descending |
+            ForEach-Object { Join-Path $_.FullName 'x64\dxc.exe' } |
+            Where-Object { Test-Path $_ } |
+            Select-Object -First 1
+          if (-not $dxc) {
+            $dxc = (Get-Command dxc.exe -ErrorAction Stop).Source
+          }
+          Write-Host "Using DXC: $dxc"
+          $src = Get-Content -Raw 'shaders\replace\7c649c422f6208e4.pixel.hlsl'
+          $anchor = '// Output luminance, blue-noise dither (reusing noiseA), and SDR saturate.'
+          if ($src.IndexOf($anchor) -lt 0) { throw "Anchor not found in 7c649c422f6208e4.pixel.hlsl" }
+
+          $presets = @(
+            @{ Name = '0-original'; Mult = $null },
+            @{ Name = '1-suave';    Mult = 'float3(0.96f, 1.00f, 1.12f)' },
+            @{ Name = '2-medio';    Mult = 'float3(0.92f, 1.00f, 1.24f)' },
+            @{ Name = '3-frio';     Mult = 'float3(0.87f, 1.00f, 1.38f)' }
+          )
+
+          New-Item -ItemType Directory -Force -Path 'dist-patch\color-balance' | Out-Null
+          foreach ($p in $presets) {
+            $dir = Join-Path 'dist-patch\color-balance' $p.Name
+            New-Item -ItemType Directory -Force -Path $dir | Out-Null
+            $hlslPath = Join-Path $env:TEMP ("wb_" + $p.Name + ".pixel.hlsl")
+            if ($null -eq $p.Mult) {
+              $code = $src
+            } else {
+              $lines = @(
+                '    // Linear white-balance correction (luminance-preserving Rec.709, SDR only)',
+                '    if (cb500.Load(min(cb500Base + 12u, RAW_MAX_OFFSET)) == 0u)',
+                '    {',
+                '        float3 linC = pow(max(color, 1e-6f), 2.2f);',
+                '        float l0 = dot(linC, float3(0.2126f, 0.7152f, 0.0722f));',
+                ('        linC *= ' + $p.Mult + ';'),
+                '        float l1 = dot(linC, float3(0.2126f, 0.7152f, 0.0722f));',
+                '        linC *= (l1 > 1e-5f) ? (l0 * rcp(l1)) : 1.0f;',
+                '        color = select(color > 0.0f, pow(clamp(linC, 1e-6f, 1.0f), 1.0f / 2.2f), 0.0f);',
+                '    }',
+                '',
+                ('    ' + $anchor)
+              )
+              $code = $src.Replace(('    ' + $anchor), ($lines -join "`n"))
+            }
+            Set-Content -Path $hlslPath -Value $code -Encoding ascii
+            $outDxil = Join-Path $dir '7c649c422f6208e4.pixel.dxil'
+            & $dxc -nologo -T ps_6_6 -E main -HV 2021 -O3 -Qstrip_reflect $hlslPath -Fo $outDxil
+            if ($LASTEXITCODE -ne 0) { throw "DXC failed for $($p.Name)" }
+            Write-Host "Compiled $outDxil ($((Get-Item $outDxil).Length) bytes)"
+          }
+
       - name: Upload vodka.exe artifact
         uses: actions/upload-artifact@v4
         with:
-          name: vodka-exe-ultimate-v0.7.0
+          name: vodka-exe-ultimate-v0.7.0-map60
           path: |
             dist-patch/vodka.exe
             dist-patch/SHA256SUMS.txt
+            dist-patch/color-balance
           retention-days: 14
