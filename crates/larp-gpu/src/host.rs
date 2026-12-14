@@ -784,6 +784,7 @@ fn sweep() {
     crate::pipeline::save_lists_soon();
     crate::drivercache::start();
     crate::shadow::let_go_idle();
+    crate::ownedslab::reap();
     crate::heaps::trim_idle_card_spare();
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);

@@ -27,7 +27,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{E_NOINTERFACE, E_POINTER, S_OK};
@@ -195,6 +195,24 @@ impl<H: Clone> Slabs<H> {
 // versa.
 static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs::new());
 static SHARED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs::new());
+// Resource private-data callbacks may run under driver locks. They must not
+// acquire SLABS/SHARED: placement can hold those while CreateHeap enters the
+// driver. This queue's lock is never held across an allocator or D3D12 call.
+static RETURNED: Mutex<Vec<(bool, Range)>> = Mutex::new(Vec::new());
+static RETURNS_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Reclaims ranges whose resource has been destroyed, outside driver callbacks.
+/// Also called by the periodic sweep so fully idle heaps do not await a new
+/// allocation before being released.
+pub(crate) fn reap() {
+    if !RETURNS_PENDING.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let returned = std::mem::take(&mut *RETURNED.lock().unwrap_or_else(|e| e.into_inner()));
+    for (shared, range) in returned {
+        give_back(shared, range);
+    }
+}
 
 fn slabs(shared: bool) -> std::sync::MutexGuard<'static, Slabs<ID3D12Heap>> {
     if shared { &SHARED } else { &SLABS }.lock().unwrap_or_else(|e| e.into_inner())
@@ -203,6 +221,7 @@ fn slabs(shared: bool) -> std::sync::MutexGuard<'static, Slabs<ID3D12Heap>> {
 /// The bytes of copies placed in the card's heaps, and of those heaps.
 #[cfg(test)]
 pub(crate) fn bytes() -> [u64; 2] {
+    reap();
     let slabs = slabs(false);
     [slabs.counts.live.load(Relaxed), slabs.counts.kept.load(Relaxed)]
 }
@@ -234,6 +253,7 @@ pub(crate) fn buffer(
     shared: bool,
     make: impl FnOnce(&ID3D12Heap, u64) -> Option<ID3D12Resource>,
 ) -> Option<Made> {
+    reap();
     // What clears a range used again must be there before one is.
     if !shared {
         zeros()?;
@@ -336,7 +356,10 @@ impl Tag {
         if left == 0 {
             // SAFETY: the last reference: boxed by `tie`, freed once.
             let tag = unsafe { Box::from_raw(this.cast::<Tag>()) };
-            give_back(tag.shared, tag.range);
+            // No allocator lock or D3D12 release from inside a resource's
+            // destruction callback. A later placement/sweep reclaims it.
+            RETURNED.lock().unwrap_or_else(|e| e.into_inner()).push((tag.shared, tag.range));
+            RETURNS_PENDING.store(true, Ordering::Release);
         }
         left
     }
@@ -385,6 +408,30 @@ fn make_heap(shared: bool) -> Option<ID3D12Heap> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn destruction_callback_does_not_wait_for_the_placement_lock() {
+        // An unknown heap number leaves the real allocator unchanged when
+        // this synthetic callback is reaped. No D3D12 adapter is required.
+        let tag = Box::into_raw(Box::new(Tag {
+            methods: Tag::METHODS,
+            references: AtomicU32::new(1),
+            shared: false,
+            range: Range { heap: u64::MAX, at: 0, bytes: ALIGN },
+        })) as usize;
+        let held = slabs(false);
+        let (sent, answer) = std::sync::mpsc::channel();
+        let release = std::thread::spawn(move || {
+            // SAFETY: the synthetic tag's unique reference, made above.
+            let count = unsafe { Tag::release(tag as *mut c_void) };
+            sent.send(count).unwrap();
+        });
+        let result = answer.recv_timeout(std::time::Duration::from_secs(2));
+        drop(held);
+        release.join().unwrap();
+        reap();
+        assert_eq!(result.unwrap(), 0, "a driver callback must not wait for placement");
+    }
 
     fn counts<H>(slabs: &Slabs<H>) -> (u64, u64) {
         (slabs.counts.live.load(Relaxed), slabs.counts.kept.load(Relaxed))
