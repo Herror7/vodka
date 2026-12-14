@@ -34,6 +34,8 @@ With multiple controllers connected, Auto checks for duplicate input from remapp
 
 If a PlayStation controller does not respond, install **SDL3** under **Runtimes** and choose **SDL** under **Settings → Controls → DualSense Controller → PlayStation input**. Restart the game. **Native** gives the controller priority and pauses other controllers while it reports input. **Auto** respects your existing environment overrides. Switching input modes keeps your saved trigger and vibration preferences.
 
+For controller-only play on build 1.0.2.1, set `Enabled = 0` and `VehicleAutoCenter = off` in `bindings.ini` to stop the vehicle camera from recentering. Restart after editing. With keyboard input disabled, F10 shows the saved mode and live editing is unavailable. Use `on` or `auto` for the stock camera.
+
 If the mouse pointer stays visible while you use a controller, try setting `LARP_HIDE_PAD_CURSOR=1`. You can also edit `bindings.ini` during play. The game reloads saved changes automatically.
 
 ### GUI launcher
