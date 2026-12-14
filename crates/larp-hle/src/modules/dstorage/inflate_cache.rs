@@ -52,14 +52,12 @@ impl Shard {
             let Some(old) = self.order.pop_front() else {
                 return;
             };
-            if let Some((_, referenced)) = self.data.get_mut(&old)
-                && std::mem::take(referenced)
-            {
-                self.order.push_back(old);
-                continue;
-            }
-            if let Some((old, _)) = self.data.remove(&old) {
-                self.used -= old.capacity();
+            if let std::collections::hash_map::Entry::Occupied(mut entry) = self.data.entry(old) {
+                if std::mem::take(&mut entry.get_mut().1) {
+                    self.order.push_back(old);
+                } else {
+                    self.used -= entry.remove().0.capacity();
+                }
             }
         }
         self.order.push_back(key);
@@ -610,6 +608,21 @@ pub(super) mod tests {
         assert_eq!(hold.as_slice(), &[0; 8]);
         assert_eq!(cache.used, 16);
     }
+    #[test]
+    fn a_full_clock_rotation_reclaims_only_the_required_bytes() {
+        let mut cache = Shard::default();
+        for i in 0..4 {
+            cache.insert(key(i), Arc::new(vec![i as u8; 8]), 32);
+            assert!(cache.get(&key(i)).is_some());
+        }
+        // Every entry gets one second chance before two cold victims leave.
+        cache.insert(key(4), Arc::new(vec![4; 16]), 32);
+        assert_eq!(cache.order, [key(2), key(3), key(4)]);
+        assert_eq!((cache.used, cache.data.len()), (32, 3));
+        assert!(cache.get(&key(0)).is_none());
+        assert!(cache.get(&key(1)).is_none());
+    }
+
     #[test]
     fn concurrent_misses_cannot_double_charge_or_override_a_value() {
         let mut cache = Shard::default();
