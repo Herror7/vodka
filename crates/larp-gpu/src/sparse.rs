@@ -450,8 +450,8 @@ struct Op {
 /// [`IDLE_US`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
 /// back once this submission has finished (and an ended buffer with it).
 pub(crate) fn send(host: &crate::host::Host) {
-    let pressure = crate::cardmem::pressure_level() != 0;
-    let idle_us = if pressure { 250_000 } else { IDLE_US };
+    let tight = crate::cardmem::pressure_level() != 0 || crate::cardmem::room() < (128 << 20);
+    let idle_us = if tight { 250_000 } else { IDLE_US };
     let urgent = URGENT.load(Ordering::Acquire);
     let now = if urgent {
         crate::host::now_us()
