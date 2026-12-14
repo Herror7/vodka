@@ -193,3 +193,101 @@ fn reflection_prepasses_keep_wave_exchange_and_guard_idle_reads() {
         assert_eq!(idle.iter().filter(|&&v| v == hash).count(), 1);
     }
 }
+
+/// On a Wave32 host, `LOCAL_WAVE_BODY` keeps cross-lane operations inside `[from, to)`
+/// wave-local (no branch widening, no LDS exchange barriers), while blocks outside `[from, to)`
+/// still widen and exchange across both host waves.
+#[test]
+fn local_wave_body_skips_widening_inside_range_and_preserves_epilogue_exchange() {
+    use super::by_hash::{Lowering, enter_lowering};
+    use super::lower::TEST_HOST_WAVE32;
+    struct RestoreWave(Option<bool>);
+    impl Drop for RestoreWave {
+        fn drop(&mut self) {
+            TEST_HOST_WAVE32.set(self.0);
+        }
+    }
+    let _restore = RestoreWave(TEST_HOST_WAVE32.replace(Some(true)));
+
+    // Mini-shader matching `CS_GenerateShadowMasks*`: a per-lane skip around an
+    // inner `s_and_b64` + `s_bcnt1_i32_b64` mask read (block starting at 0x18).
+    let words: Vec<u32> = vec![
+        s_mov_b32(5, 0x80),
+        s_load_dwordx4(8, 4)[0],
+        s_load_dwordx4(8, 4)[1],
+        // 0x0c: v_cmp_eq_u32 vcc, 0, v0
+        0x7C00_0000 | 0xC2 << 17 | 128,
+        // 0x10: s_and_saveexec_b64 s[20:21], vcc
+        0xBE80_0000 | 20 << 16 | 0x24 << 8 | VCC_LO,
+        // 0x14: s_cbranch_execz +3 (skips 0x18..0x24)
+        0xBF80_0000 | 8 << 16 | 3,
+        // 0x18: s_and_b64 s[22:23], vcc, exec
+        0x8000_0000 | 0x0F << 23 | 22 << 16 | EXEC_LO << 8 | VCC_LO,
+        // 0x1c: s_bcnt1_i32_b64 s24, s[22:23]
+        0xBE80_0000 | 24 << 16 | 0x10 << 8 | 22,
+        // 0x20: v_mov_b32 v0, s24
+        0x7E00_0000 | 0x001 << 9 | 24,
+        // 0x24: s_or_b64 exec, exec, s[20:21]
+        0x8000_0000 | 0x11 << 23 | EXEC_LO << 16 | 20 << 8 | EXEC_LO,
+        // 0x28: buffer_store_dword v0, off, s[8:11], 0
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | (8 >> 2) << 16,
+        S_ENDPGM,
+    ];
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 8,
+        layout: vec![
+            RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+            RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+        ],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        }],
+        io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [64, 1, 1] }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
+    let run = |range: Option<(usize, usize)>| {
+        let _g = enter_lowering(Lowering { local_wave_body: range, ..Lowering::default() });
+        let (shader, _) = super::widen(&c, &native, &p, false).expect("widen");
+        if let Ok(mut v) = super::validator::Validator::load(super::validator::Validator::default_path().as_deref()) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+        shader
+    };
+
+    // Baseline without `local_wave_body`: the per-lane skip around `s_bcnt1_i32_b64`
+    // is widened and the two host waves exchange through LDS.
+    let baseline = run(None);
+    assert_eq!(super::WIDENED.get(), 1);
+
+    // With `local_wave_body` covering the skipped block at 0x18: no branch is widened
+    // and no cross-wave exchange LDS is needed.
+    let local_all = run(Some((0x18, 0x24)));
+    assert_eq!(super::WIDENED.get(), 0);
+    assert_eq!(local_all.lds_meetings, [0, 0]);
+    assert_ne!(local_all.dxil, baseline.dxil);
+
+    // With `local_wave_body` ending right before block 0x18: the epilogue outside
+    // `[from, to)` still widens and matches the full WaveWide baseline byte-for-byte.
+    let epilogue_wide = run(Some((0x00, 0x18)));
+    assert_eq!(super::WIDENED.get(), 1);
+    assert_eq!(epilogue_wide.dxil, baseline.dxil);
+
+    // On a Wave64 host (`exchange.is_none()`), `local_wave_body` is a complete no-op.
+    TEST_HOST_WAVE32.set(Some(false));
+    let w64_base = run(None);
+    let w64_local = run(Some((0x18, 0x24)));
+    assert_eq!(w64_base.dxil, w64_local.dxil);
+}

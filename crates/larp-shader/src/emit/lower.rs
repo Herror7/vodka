@@ -5621,14 +5621,16 @@ impl<'a> Lower<'a> {
 
     /// A dword of a lane mask as a number: the ballot of the lanes' bits,
     /// taken in the block that writes the mask (see [`MaskData`]).
-    /// Whether console offset `offset` falls inside this program's `LOCAL_WAVE_BODY`
-    /// range on a Wave32 host (`exchange.is_some()` and not already `self.local`).
-    fn in_local_wave_body(&self, offset: usize) -> bool {
+    /// Whether basic block `b`'s start offset falls inside this program's
+    /// `LOCAL_WAVE_BODY` range on a Wave32 host (`exchange.is_some()` and not
+    /// already `self.local`). Every cross-lane site checks the block's start
+    /// offset so all instructions and ballots in a block are classified alike.
+    fn in_local_wave_body(&self, b: usize) -> bool {
         self.exchange.is_some()
             && !self.local
             && super::by_hash::current_lowering()
                 .local_wave_body
-                .is_some_and(|(from, to)| (from..to).contains(&offset))
+                .is_some_and(|(from, to)| (from..to).contains(&self.x.p.blocks[b].offset))
     }
 
     fn mask_dword(&mut self, v: Value) -> Result<V, Why> {
@@ -5641,7 +5643,7 @@ impl<'a> Lower<'a> {
         // say) is the ballot of the lanes that are there: all of them, where two exchanging
         // host waves know every lane runs that block.
         let made = self.def_block.get(&lo).copied();
-        let local_body = made.is_some_and(|b| self.in_local_wave_body(self.x.p.blocks[b].offset));
+        let local_body = made.is_some_and(|b| self.in_local_wave_body(b));
         let whole = self.exchange.is_some()
             && !self.local
             && !local_body
@@ -6763,7 +6765,7 @@ impl<'a> Lower<'a> {
         let some = self.s.op(at, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[bit]);
         self.s.flags |= flags::WAVE_OPS;
         if !self.exchange.as_ref().is_some_and(|e| !e.1)
-            || made.is_some_and(|b| self.in_local_wave_body(self.x.p.blocks[b].offset))
+            || made.is_some_and(|b| self.in_local_wave_body(b))
         {
             return Ok(some);
         }
@@ -12163,7 +12165,7 @@ impl<'a> Lower<'a> {
                     self.cross_lane(false)?;
                 }
                 if let Some(slot) = self.exchange.as_ref().map(|e| e.0) {
-                    if (self.local && self.local_any) || self.in_local_wave_body(inst.machine.offset) {
+                    if (self.local && self.local_any) || self.in_local_wave_body(self.cur_ir) {
                         // this host wave's lane of that number (lanes 32..63 are 0..31 here)
                         let k31 = self.s.m.i32(31);
                         let here = self.s.m.bin(self.cur, Bin::And, lane, k31);
@@ -12220,7 +12222,7 @@ impl<'a> Lower<'a> {
                     return Err("a lane write in a half-wave");
                 }
                 let mut me = self.console_lane();
-                if self.in_local_wave_body(inst.machine.offset) {
+                if self.in_local_wave_body(self.cur_ir) {
                     // Mirror wave-uniform scalar lane spills into both host waves (0..31)
                     // so body-local `v_readlane_b32` reads the exact spilled scalar on each half.
                     let k31 = self.s.m.i32(31);
@@ -12293,7 +12295,7 @@ impl<'a> Lower<'a> {
                 let (mine, any) = self.first_lane(a, guard);
                 let halves = self.exchange.as_ref().is_some_and(|e| !e.1)
                     && !self.local
-                    && !self.in_local_wave_body(inst.machine.offset);
+                    && !self.in_local_wave_body(self.cur_ir);
                 let r = if halves && !alike {
                     if !self.all_lanes(self.cur_ir) {
                         // shortcut: this takes the host wave's own first lane, exact when
