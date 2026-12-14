@@ -927,7 +927,21 @@ impl Hasher for KeyHasher {
         self.0
     }
     fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
+        // Byte-view records and promoted table slots reach us as byte
+        // slices. Mix a word at a time, even when the slice is unaligned.
+        let (words, mut tail) = bytes.as_chunks::<8>();
+        if !words.is_empty() {
+            self.write_usize(bytes.len());
+            for &word in words {
+                self.write_u64(u64::from_ne_bytes(word));
+            }
+            // An odd number of slots leaves one more u32 to mix.
+            if let Some((slot, rest)) = tail.split_first_chunk::<4>() {
+                self.write_u32(u32::from_ne_bytes(*slot));
+                tail = rest;
+            }
+        }
+        for &b in tail {
             self.write_u64(u64::from(b));
         }
     }
@@ -2991,6 +3005,47 @@ mod tests {
         assert!(old.upgrade().is_some());
         drop(ended);
         assert!(old.upgrade().is_none());
+    }
+
+    #[test]
+    fn key_hasher_mixes_each_word_and_trailing_byte() {
+        let hash = |bytes: &[u8]| {
+            let mut h = KeyHasher::default();
+            h.write_usize(0x1234);
+            h.write(bytes);
+            h.finish()
+        };
+        let mut data: [u8; 65] = std::array::from_fn(|i| i as u8);
+        let mut expected = KeyHasher::default();
+        expected.write_usize(0x1234);
+        expected.write_usize(12);
+        expected.write_u64(u64::from_ne_bytes([1, 2, 3, 4, 5, 6, 7, 8]));
+        expected.write_u32(u32::from_ne_bytes([9, 10, 11, 12]));
+        assert_eq!(hash(&data[1..13]), expected.finish());
+
+        for len in 0..=64 {
+            let bytes = &mut data[1..1 + len];
+            let original = hash(bytes);
+            for i in 0..len {
+                bytes[i] ^= 0x80;
+                assert_ne!(hash(bytes), original, "length {len}, byte {i}");
+                bytes[i] ^= 0x80;
+            }
+        }
+    }
+
+    #[test]
+    fn promoted_table_keys_match_borrowed_slots_after_growth() {
+        let mut bundles = crate::host::FastMap::default();
+        for i in 0..128u32 {
+            bundles.insert(vec![7, i, 9, 0x1234, 0x8000_0000], i);
+        }
+        for i in 0..128u32 {
+            let slots = [7, i, 9, 0x1234, 0x8000_0000];
+            assert_eq!(bundles.get(slots.as_slice()), Some(&i));
+            assert_eq!(bundles.get(&slots[..4]), None);
+            assert_eq!(bundles.get([7, i, 9, 0x1234, 0].as_slice()), None);
+        }
     }
 
     #[test]
