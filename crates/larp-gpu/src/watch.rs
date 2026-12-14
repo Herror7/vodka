@@ -1155,7 +1155,7 @@ const BLOCK: usize = PAGE;
 /// Blocks per [`BLOCK_LOCKS`] stripe (`16 * 64 KiB = 1 MiB`), and stripes
 /// protecting off-lock `VirtualProtect` calls.
 const STRIPE_BLOCKS: usize = 16;
-const BLOCK_STRIPES: usize = 64;
+const BLOCK_STRIPES: usize = u64::BITS as usize;
 static BLOCK_LOCKS: [Mutex<()>; BLOCK_STRIPES] = [const { Mutex::new(()) }; BLOCK_STRIPES];
 /// Number of off-lock `VirtualProtect(PAGE_READWRITE)` calls in flight per stripe.
 static OFF_LOCK_OPEN: [AtomicUsize; BLOCK_STRIPES] = [const { AtomicUsize::new(0) }; BLOCK_STRIPES];
@@ -1214,19 +1214,39 @@ enum BlockStripeGuard {
     Many(Vec<std::sync::MutexGuard<'static, ()>>),
 }
 
-fn lock_block_stripes(start: usize, end: usize) -> BlockStripeGuard {
+/// One bit per lock for the byte range `[start, end)`. Consecutive stripes
+/// wrap from the highest lock back to zero.
+fn block_stripe_mask(start: usize, end: usize) -> u64 {
     if start >= end {
-        return BlockStripeGuard::Many(Vec::new());
+        return 0;
     }
-    let b0 = start / BLOCK;
-    let b1 = (end - 1) / BLOCK;
-    let s0 = b0 / STRIPE_BLOCKS;
-    let s1 = b1 / STRIPE_BLOCKS;
-    if s0 == s1 {
-        let stripe = s0 & (BLOCK_STRIPES - 1);
-        return BlockStripeGuard::One(BLOCK_LOCKS[stripe].lock().unwrap_or_else(|e| e.into_inner()));
+    let first = start / BLOCK / STRIPE_BLOCKS;
+    let last = (end - 1) / BLOCK / STRIPE_BLOCKS;
+    let count = last - first + 1;
+    if count >= BLOCK_STRIPES {
+        return u64::MAX;
     }
-    if s1 - s0 + 1 >= BLOCK_STRIPES {
+    ((1u64 << count) - 1).rotate_left((first % BLOCK_STRIPES) as u32)
+}
+
+// Take each lock once, in ascending order even when the range wraps.
+fn block_stripe_indices(mut mask: u64) -> impl Iterator<Item = usize> {
+    std::iter::from_fn(move || {
+        if mask == 0 {
+            return None;
+        }
+        let index = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        Some(index)
+    })
+}
+
+fn lock_block_mask(mask: u64) -> BlockStripeGuard {
+    let lock = |i: usize| BLOCK_LOCKS[i].lock().unwrap_or_else(|e| e.into_inner());
+    if mask.is_power_of_two() {
+        return BlockStripeGuard::One(lock(mask.trailing_zeros() as usize));
+    }
+    if mask == u64::MAX {
         return BlockStripeGuard::Many(
             BLOCK_LOCKS
                 .iter()
@@ -1234,24 +1254,20 @@ fn lock_block_stripes(start: usize, end: usize) -> BlockStripeGuard {
                 .collect(),
         );
     }
-    let mut stripes: Vec<usize> = (s0..=s1).map(|s| s & (BLOCK_STRIPES - 1)).collect();
-    stripes.sort_unstable();
-    stripes.dedup();
-    BlockStripeGuard::Many(
-        stripes
-            .into_iter()
-            .map(|s| BLOCK_LOCKS[s].lock().unwrap_or_else(|e| e.into_inner()))
-            .collect(),
-    )
+    let mut guards = Vec::with_capacity(mask.count_ones() as usize);
+    for i in block_stripe_indices(mask) {
+        guards.push(lock(i));
+    }
+    BlockStripeGuard::Many(guards)
 }
 
-fn lock_block_stripe_list(stripes: &mut Vec<usize>) -> Vec<std::sync::MutexGuard<'static, ()>> {
-    stripes.sort_unstable();
-    stripes.dedup();
-    stripes
-        .iter()
-        .map(|&s| BLOCK_LOCKS[s].lock().unwrap_or_else(|e| e.into_inner()))
-        .collect()
+fn lock_block_stripes(start: usize, end: usize) -> BlockStripeGuard {
+    // Keep the common single-stripe write off the batch path.
+    if start < end && start / BLOCK / STRIPE_BLOCKS == (end - 1) / BLOCK / STRIPE_BLOCKS {
+        let i = block_stripe(start / BLOCK);
+        return BlockStripeGuard::One(BLOCK_LOCKS[i].lock().unwrap_or_else(|e| e.into_inner()));
+    }
+    lock_block_mask(block_stripe_mask(start, end))
 }
 
 struct Guards {
@@ -2350,37 +2366,35 @@ fn open(g: &mut Guards, start: usize, end: usize) -> bool {
 pub(crate) fn opening(ranges: impl Iterator<Item = (usize, usize)>) {
     // What shaders wrote goes back there: not final any longer
     // (`crate::finals`).
-    let ranges: Vec<(usize, usize)> = ranges.collect();
-    for &(at, len) in &ranges {
-        crate::finals::written(at, len, true);
+    let mut spans: smallvec::SmallVec<[(usize, usize); 8]> = ranges.collect();
+    let stripes = opening_stripes(&mut spans, |at, len| crate::finals::written(at, len, true));
+    if stripes == 0 {
+        return;
     }
-    let ranges = ranges.into_iter();
-    // The byte ranges whose guarded blocks are opened.
-    let mut spans: Vec<(usize, usize)> = Vec::new();
-    let mut stripes: Vec<usize> = Vec::new();
-    for (at, len) in ranges {
-        let end = at.saturating_add(len);
-        if at < end {
-            let s0 = (at / BLOCK) / STRIPE_BLOCKS;
-            let s1 = ((end - 1) / BLOCK) / STRIPE_BLOCKS;
-            if s1 - s0 + 1 >= BLOCK_STRIPES {
-                stripes.extend(0..BLOCK_STRIPES);
-            } else {
-                stripes.extend((s0..=s1).map(|s| s & (BLOCK_STRIPES - 1)));
-            }
-        }
-        spans.push((at, end));
-    }
-    let _stripes = lock_block_stripe_list(&mut stripes);
+    let _stripes = lock_block_mask(stripes);
     let mut g = guards_mut();
     // Every opening under one hold (a block taken off the guards here is
     // read-only until `open_blocks` below, and a write to it meanwhile must
     // find the lock held).
     let mut to_open = Vec::new();
-    for (a, b) in spans {
+    for &(a, b) in &spans {
         open_into(&mut g, a, b, &mut to_open);
     }
     open_blocks(to_open);
+}
+
+/// Report each original range before taking the stripe locks. Reuse its
+/// storage for the half-open span for `open_into` and collect the locks.
+fn opening_stripes(spans: &mut [(usize, usize)], mut written: impl FnMut(usize, usize)) -> u64 {
+    let mut stripes = 0;
+    for span in spans {
+        let (at, len) = *span;
+        written(at, len);
+        let end = at.saturating_add(len);
+        *span = (at, end);
+        stripes |= block_stripe_mask(at, end);
+    }
+    stripes
 }
 
 /// [`open`]'s notes; the blocks to give write access back to are put in
@@ -3394,6 +3408,50 @@ mod watch_tests {
                 CloseHandle(self.mapping);
             }
         }
+    }
+
+    #[test]
+    fn block_stripes_match_sorted_unique_locks_across_wraps() {
+        const WIDTH: usize = STRIPE_BLOCKS * BLOCK;
+        for first in 0..BLOCK_STRIPES {
+            for count in 1..=BLOCK_STRIPES + 1 {
+                let start = (first + 1) * WIDTH - 1;
+                let end = (first + count) * WIDTH;
+                let mut expected: Vec<_> = (first..first + count)
+                    .map(|i| block_stripe(i * STRIPE_BLOCKS))
+                    .collect();
+                expected.sort_unstable();
+                expected.dedup();
+                assert!(block_stripe_indices(block_stripe_mask(start, end)).eq(expected));
+            }
+        }
+    }
+
+    #[test]
+    fn copy_back_stripes_deduplicate_overlaps_and_skip_empty_ranges() {
+        const WIDTH: usize = STRIPE_BLOCKS * BLOCK;
+        let wrap = BLOCK_STRIPES * WIDTH;
+        let mut spans = [
+            (wrap - 1, 2),
+            (0, WIDTH),
+            (2 * WIDTH, WIDTH),
+            (4 * WIDTH, 0),
+            (usize::MAX - 1, 8),
+        ];
+        let original = spans;
+        let mut reported = Vec::new();
+        let mask = opening_stripes(&mut spans, |at, len| reported.push((at, len)));
+        assert_eq!(reported, original);
+        assert!(block_stripe_indices(mask).eq([0, 2, BLOCK_STRIPES - 1]));
+        assert_eq!(spans[0], (wrap - 1, wrap + 1));
+        assert_eq!(spans[2], (2 * WIDTH, 3 * WIDTH));
+        assert_eq!(spans[3], (4 * WIDTH, 4 * WIDTH));
+        assert_eq!(spans[4], (usize::MAX - 1, usize::MAX));
+        assert_eq!(opening_stripes(&mut [], |_, _| unreachable!()), 0);
+        let mut empty = [(usize::MAX, 1), (0, 0)];
+        assert_eq!(opening_stripes(&mut empty, |_, _| {}), 0);
+        assert_eq!(block_stripe_mask(1, 0), 0);
+        assert_eq!(block_stripe_mask(0, usize::MAX), u64::MAX);
     }
 
     #[test]
