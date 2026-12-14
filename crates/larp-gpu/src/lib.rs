@@ -94,6 +94,7 @@ mod hairtables;
 mod halves;
 mod host;
 mod indirect;
+mod keptagain;
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;

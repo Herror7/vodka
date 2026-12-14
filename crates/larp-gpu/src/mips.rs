@@ -2216,6 +2216,10 @@ struct Store {
     looked: Option<u64>,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
+    /// Textures asked for again soon after their drop (`crate::keptagain`),
+    /// and the frame and count of the drops passed over in it.
+    again: crate::keptagain::Guard,
+    passes: (u64, usize),
 }
 
 impl Store {
@@ -2225,6 +2229,10 @@ impl Store {
     fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<(Arc<Hosted>, Option<Arc<Hashes>>)> {
         let Some(s) = self.by_name.get_mut(&name) else {
             add(NOT_FOUND, 1);
+            if crate::keptagain::on() {
+                let limit = crate::keptagain::limit(self.kept.len());
+                self.again.asked((name.path, name.index, name.first), crate::keptagain::now_ms(), limit);
+            }
             return None;
         };
         if s.key != *key {
@@ -2247,6 +2255,9 @@ impl Store {
             add(FROM_SHOWN, 1);
         }
         s.users += 1;
+        if crate::keptagain::on() {
+            self.again.found((name.path, name.index, name.first), crate::keptagain::now_ms());
+        }
         Some((s.hosted.clone(), s.hashes.clone()))
     }
 
@@ -2301,6 +2312,9 @@ impl Store {
             return;
         }
         let frame = crate::frame::current();
+        if crate::keptagain::on() {
+            crate::keptagain::HOLDING.store(self.again.holding() as u64, Relaxed);
+        }
         if self.looked == Some(frame) {
             self.trim_to_limit(frame);
             return;
@@ -2359,9 +2373,46 @@ impl Store {
         dropped
     }
 
+    /// The least recently kept texture leaves the store (counted): its
+    /// bytes, none with nothing kept. A protected one (`crate::keptagain`) is
+    /// moved to the newest end instead, `Some(0)`, so the caller goes on to
+    /// the next.
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
+        let (&since, &name) = self.kept.first_key_value()?;
+        if crate::keptagain::on() && self.pass_over(name, since, frame) {
+            return Some(0);
+        }
         let (_, name) = self.kept.pop_first()?;
-        self.drop_named(frame, name)
+        let bytes = self.drop_named(frame, name)?;
+        if crate::keptagain::on() {
+            self.again.dropped((name.path, name.index, name.first), crate::keptagain::now_ms());
+        }
+        Some(bytes)
+    }
+
+    /// Whether `name` (kept at `since`) was passed over: protected, and fewer
+    /// drops passed over this frame than textures kept (so a trim ends).
+    /// With nothing to be kept at all, none is.
+    fn pass_over(&mut self, name: Name, since: u64, frame: u64) -> bool {
+        if self.limit == 0 {
+            return false;
+        }
+        if self.passes.0 != frame {
+            self.passes = (frame, 0);
+        }
+        if self.passes.1 >= self.kept.len() {
+            return false;
+        }
+        let Some(s) = self.by_name.get_mut(&name) else { return false };
+        if !self.again.pass_over((name.path, name.index, name.first), s.bytes, crate::keptagain::now_ms()) {
+            return false;
+        }
+        self.passes.1 += 1;
+        self.kept.remove(&since);
+        self.tick += 1;
+        s.since = self.tick;
+        self.kept.insert(self.tick, name);
+        true
     }
 
     /// Kept texture `name`, out of [`Store::kept`] already, leaves the store

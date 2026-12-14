@@ -272,17 +272,29 @@ static BAND_CALLS: AtomicU64 = AtomicU64::new(0);
 /// | 0     | 0               | 0      | 0             |
 /// | 1     | 1               | 0      | 0             |
 /// | 2     | 1               | 1      | 0             |
-/// | 3     | 2               | 1      | 1             |
-/// | 4     | 2               | 2      | 2             |
-/// (LarpCity PR #5691.)
+/// | 3     | 2               | 1      | 0             |
+/// | 4     | 2               | 2      | 1             |
+/// (LarpCity PR #5691 + amer v5.2.x near-band protection.)
 pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
     let far = band <= 1;
     match level {
         0 => 0,
         1 => u32::from(far),
         2 => u32::from(band <= 2),
-        3 => 1 + u32::from(far),
-        _ => MOST_TEXTURE_DROP,
+        3 => {
+            if far {
+                2
+            } else {
+                u32::from(band == 2)
+            }
+        }
+        _ => {
+            if band <= 2 {
+                MOST_TEXTURE_DROP
+            } else {
+                1
+            }
+        }
     }
 }
 
@@ -304,9 +316,10 @@ pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
 /// [`LOWER_FRAMES`] frames (no refusals, the pool under nine tenths of its
 /// budget, pressure above the card's floor), the calm
 /// asked for doubling each time a lowering is undone soon after
-/// ([`BOUNCE_FRAMES`]), up to [`MOST_BOUNCES`] doublings. A card with room
-/// stays at level 0: nothing changes there.
-/// (LarpCity PR #5691.)
+/// ([`BOUNCE_FRAMES`]), up to [`MOST_BOUNCES`] doublings. Levels above
+/// [`CARD_OVER_MOST`] recover faster ([`LOWER_EMERGENCY_FRAMES`]) once
+/// refusals and OS-budget overruns stop, even with a full pool.
+/// (LarpCity PR #5691 + amer v5.2.x.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Pressure {
     pub(crate) level: u32,
@@ -337,6 +350,8 @@ pub(crate) const MOST_PRESSURE: u32 = 4;
 const CARD_OVER_MOST: u32 = 2;
 const RAISE_FRAMES: u32 = 8;
 const LOWER_FRAMES: u32 = 450;
+/// Fast recovery calm above [`CARD_OVER_MOST`] once refusals and OS-budget overruns stop.
+const LOWER_EMERGENCY_FRAMES: u32 = 120;
 const BOUNCE_FRAMES: u32 = 300;
 const MOST_BOUNCES: u32 = 3;
 
@@ -370,7 +385,18 @@ impl Pressure {
             return None;
         }
         self.hot = 0;
+        if self.level > floor && self.level > CARD_OVER_MOST {
+            self.calm += 1;
+            if self.calm >= LOWER_EMERGENCY_FRAMES << self.bounces {
+                self.calm = 0;
+                self.level -= 1;
+                self.since_lower = 0;
+                return Some(self.level);
+            }
+            return None;
+        }
         if s.pool_milli >= 900 || self.level == floor {
+            // Full but taking what it asks: hold.
             self.calm = 0;
             return None;
         }
@@ -459,6 +485,7 @@ pub(crate) fn pressure_tick(frame: u64) {
         return;
     }
     let card = figures();
+    repromote_after_spill(card);
     // Only this function accesses PRESSURE, always by try_lock. Serialize
     // the sample and elastic step so two ticks cannot consume the same event.
     let Ok(mut g) = PRESSURE.try_lock() else { return };
@@ -488,6 +515,47 @@ pub(crate) fn pressure_tick(frame: u64) {
         let level = p.level;
         drop(g);
         summary(level, used, budget, refused, f, interval);
+    }
+}
+
+/// Bytes of headroom left under the card's target (`u64::MAX` when unknown).
+pub(crate) fn room() -> u64 {
+    figures().map_or(u64::MAX, |f| f.target().saturating_sub(f.used))
+}
+
+/// How far under the OS budget VRAM must come back before card heaps are
+/// re-promoted to HIGH residency priority ([`Spill`]).
+const SPILL_CLEAR: u64 = 128 << 20;
+
+/// Whether the card's use went over its OS budget and has not yet come back.
+#[derive(Debug, Default)]
+struct Spill(bool);
+
+impl Spill {
+    /// True once when a use that was over `budget` is back at least [`SPILL_CLEAR`] under it.
+    fn step(&mut self, used: u64, budget: u64) -> bool {
+        if used > budget {
+            self.0 = true;
+        } else if used.saturating_add(SPILL_CLEAR) <= budget {
+            return std::mem::take(&mut self.0);
+        }
+        false
+    }
+}
+
+/// What went over the OS budget may have been demoted to system RAM by WDDM;
+/// once VRAM headroom returns, ask for card heaps at HIGH residency priority again.
+fn repromote_after_spill(card: Option<Figures>) {
+    static SPILL: Mutex<Spill> = Mutex::new(Spill(false));
+    let Some(f) = card else { return };
+    let back = SPILL.lock().unwrap_or_else(std::sync::PoisonError::into_inner).step(f.used, f.budget);
+    if back && let Some(host) = crate::host::host() {
+        crate::heaps::repromote_card_heaps(&host.device);
+        tracing::info!(
+            card_mb = f.used >> 20,
+            budget_mb = f.budget >> 20,
+            "card memory: back under the budget; card heaps asked for at high residency priority again"
+        );
     }
 }
 
@@ -877,8 +945,8 @@ mod tests {
         assert_eq!((0..=3).map(|b| adaptive_drop(0, b)).collect::<Vec<_>>(), [0, 0, 0, 0]);
         assert_eq!((0..=3).map(|b| adaptive_drop(1, b)).collect::<Vec<_>>(), [1, 1, 0, 0]);
         assert_eq!((0..=3).map(|b| adaptive_drop(2, b)).collect::<Vec<_>>(), [1, 1, 1, 0]);
-        assert_eq!((0..=3).map(|b| adaptive_drop(3, b)).collect::<Vec<_>>(), [2, 2, 1, 1]);
-        assert_eq!((0..=3).map(|b| adaptive_drop(MOST_PRESSURE, b)).collect::<Vec<_>>(), [2, 2, 2, 2]);
+        assert_eq!((0..=3).map(|b| adaptive_drop(3, b)).collect::<Vec<_>>(), [2, 2, 1, 0]);
+        assert_eq!((0..=3).map(|b| adaptive_drop(MOST_PRESSURE, b)).collect::<Vec<_>>(), [2, 2, 2, 1]);
     }
 
     #[test]
@@ -942,13 +1010,28 @@ mod tests {
         assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES * MOST_PRESSURE), [1, 2, 3, 4]);
         // Held at the most.
         assert!(run(&mut p, PRESSED, 1000).is_empty());
-        // A full pool that takes what it asks for holds the level.
+        // Above CARD_OVER_MOST it comes back quickly once refusals stop, even with a full pool.
+        assert_eq!(
+            run(&mut p, Sample { pool_milli: 990, ..CALM }, LOWER_EMERGENCY_FRAMES * 2),
+            [3, 2]
+        );
+        // From there a full pool that takes what it asks for holds the level.
         assert!(run(&mut p, Sample { pool_milli: 990, ..CALM }, 10_000).is_empty());
         assert_eq!(run(&mut p, CALM, LOWER_FRAMES - 1), Vec::<u32>::new());
-        assert_eq!(run(&mut p, CALM, 1), [3]);
+        assert_eq!(run(&mut p, CALM, 1), [1]);
         // The card past its target presses as refusals do.
         let mut q = Pressure::default();
         assert_eq!(run(&mut q, OVER_TARGET, RAISE_FRAMES), [1]);
+    }
+
+    #[test]
+    fn heaps_are_raised_again_once_after_a_spill_clears() {
+        let mut s = Spill::default();
+        assert!(!s.step(6 * GIB, 7 * GIB), "never over");
+        assert!(!s.step(7 * GIB + 1, 7 * GIB));
+        assert!(!s.step(7 * GIB - 1, 7 * GIB), "not clear of the budget yet");
+        assert!(s.step(7 * GIB - SPILL_CLEAR, 7 * GIB));
+        assert!(!s.step(6 * GIB, 7 * GIB), "once per spill");
     }
 
     #[test]
@@ -1021,12 +1104,12 @@ mod tests {
             assert_eq!(p.step(OVER_TARGET), None);
         }
         assert_eq!(run(&mut p, over, RAISE_FRAMES * 2), [3, 4]);
-        assert!(run(&mut p, OVER_TARGET, LOWER_FRAMES - 1).is_empty());
+        assert!(run(&mut p, OVER_TARGET, LOWER_EMERGENCY_FRAMES - 1).is_empty());
         assert_eq!(p.step(over), None);
-        assert!(run(&mut p, OVER_TARGET, LOWER_FRAMES - 1).is_empty());
+        assert!(run(&mut p, OVER_TARGET, LOWER_EMERGENCY_FRAMES - 1).is_empty());
         assert_eq!(p.step(OVER_TARGET), Some(3));
         assert_eq!(run(&mut p, over, RAISE_FRAMES), [4]);
-        assert!(run(&mut p, OVER_TARGET, LOWER_FRAMES * 2 - 1).is_empty());
+        assert!(run(&mut p, OVER_TARGET, LOWER_EMERGENCY_FRAMES * 2 - 1).is_empty());
         assert_eq!(p.step(OVER_TARGET), Some(3));
     }
 

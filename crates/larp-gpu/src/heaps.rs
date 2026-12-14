@@ -1222,6 +1222,29 @@ fn fixed_kind(kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Kind {
     }
 }
 
+/// Asks for every live card heap at `D3D12_RESIDENCY_PRIORITY_HIGH` again
+/// (`crate::cardmem`, after VRAM use went over the OS budget and came back),
+/// so heaps demoted to system RAM by WDDM can return to local VRAM.
+pub(crate) fn repromote_card_heaps(device: &ID3D12Device) {
+    let Ok(dev1) = device.cast::<ID3D12Device1>() else { return };
+    // Collected first: the residency call stays outside the pools' lock.
+    let heaps: Vec<ID3D12Heap> = {
+        let pools = pools();
+        [Kind::Card, Kind::CardTilesFixed]
+            .into_iter()
+            .flat_map(|k| pools[k as usize].heaps.iter().flatten().map(|h| h.heap.clone()))
+            .collect()
+    };
+    for heap in &heaps {
+        if let Ok(pageable) = heap.cast::<ID3D12Pageable>() {
+            let objects = [Some(pageable)];
+            let priorities = [D3D12_RESIDENCY_PRIORITY_HIGH];
+            // SAFETY: single valid heap pageable and matching priority pointer.
+            let _ = unsafe { dev1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
+        }
+    }
+}
+
 /// For the line of `crate::made`: buffers placed and given back since the
 /// start, pieces lost, heaps held, heaps released since the start.
 pub(crate) fn counts() -> [u64; 5] {
