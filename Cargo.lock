@@ -309,6 +309,7 @@ dependencies = [
  "larp-opus",
  "larp-pe",
  "larp-tracy",
+ "memchr",
  "opus-pure",
  "tracing",
  "windows",

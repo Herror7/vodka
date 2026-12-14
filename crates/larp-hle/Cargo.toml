@@ -19,6 +19,7 @@ larp-opus.workspace = true
 opus-pure.workspace = true
 zlib-rs.workspace = true
 blake3.workspace = true
+memchr.workspace = true
 tracing.workspace = true
 larp-tracy.workspace = true
 # DualSense audio haptics (`gameinput/haptics.rs`, from larpcity/larp).

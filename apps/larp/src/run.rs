@@ -293,6 +293,8 @@ pub fn run(
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());
     larp_hle::mouselook::install_for(&hash, image.base());
+    // The title image has been relocated and its threads have not started.
+    unsafe { larp_hle::exitgame::install(&hash, image.base()) };
     larp_hle::vehicle::install_for(&hash, image.base());
     // Waking the title's job workers at its main thread's task-graph joins
     // (`LARP_JOIN_WAKE`, auto-on at 12+ logical threads; 0 disables).
